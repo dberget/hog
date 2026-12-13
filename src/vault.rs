@@ -20,11 +20,61 @@ pub struct VaultCandidate {
     pub available_bytes: Option<u64>,
 }
 
-/// Discovers mounted cloud storage (Google Drive, iCloud Drive, Dropbox, OneDrive)
-/// and external drives (`/Volumes/*`) so an agent can set up `hog vault` with one call.
+/// Returns true if `path` looks like an `rclone` remote (e.g. `gdrive:hog-vault`,
+/// `s3:my-bucket/hog-vault`), as opposed to a local filesystem path.
+pub fn is_rclone_remote(path: &str) -> bool {
+    let Some((remote, _)) = path.split_once(':') else { return false; };
+    !remote.is_empty()
+        && !remote.contains('/')
+        && !remote.starts_with('.')
+        && remote.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn rclone_join(base: &str, child: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with(':') {
+        format!("{base}{child}")
+    } else {
+        format!("{base}/{child}")
+    }
+}
+
+fn run_rclone(args: &[&str]) -> Result<(), String> {
+    let out = std::process::Command::new("rclone")
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run `rclone`: {e} (is rclone installed?)"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Err(format!("rclone {} failed: {}", args.first().copied().unwrap_or(""), stderr.trim()))
+    }
+}
+
+/// Discovers mounted cloud storage (Google Drive, iCloud Drive, Dropbox, OneDrive),
+/// configured `rclone` remotes (`gdrive:`, `s3:`, etc.), and external drives (`/Volumes/*`).
 pub fn discover_destinations() -> Vec<VaultCandidate> {
     let mut out = Vec::new();
     let home = std::env::var_os("HOME").map(PathBuf::from);
+
+    // 0. Configured rclone remotes (gdrive:, s3:, b2:, dropbox:, etc.)
+    if let Ok(res) = std::process::Command::new("rclone").arg("listremotes").output() {
+        if res.status.success() {
+            for line in String::from_utf8_lossy(&res.stdout).lines() {
+                let remote = line.trim();
+                if remote.ends_with(':') && remote.len() > 1 {
+                    let name = remote.trim_end_matches(':');
+                    out.push(VaultCandidate {
+                        kind: "rclone".into(),
+                        label: format!("rclone ({remote})"),
+                        suggested_path: format!("{name}:hog-vault"),
+                        available_bytes: None,
+                    });
+                }
+            }
+        }
+    }
 
     if let Some(ref h) = home {
         // 1. macOS CloudStorage mounts (Google Drive, OneDrive, Dropbox, Box, etc.)
@@ -203,13 +253,21 @@ pub fn save(state: &VaultState) -> std::io::Result<()> {
 }
 
 pub fn configure(path: &str, ttl_days: Option<u64>) -> Result<VaultState, String> {
-    let norm = rules::normalize_scope(path);
-    if norm == "*" {
-        return Err("vault path must be a concrete directory path".into());
-    }
-    fs::create_dir_all(&norm).map_err(|e| format!("cannot create vault dir '{norm}': {e}"))?;
+    let trimmed = path.trim();
+    let target = if is_rclone_remote(trimmed) {
+        // Verify rclone is reachable and create the remote directory.
+        run_rclone(&["mkdir", trimmed])?;
+        trimmed.trim_end_matches('/').to_string()
+    } else {
+        let norm = rules::normalize_scope(trimmed);
+        if norm == "*" {
+            return Err("vault path must be a concrete directory path or rclone remote (e.g. gdrive:hog-vault)".into());
+        }
+        fs::create_dir_all(&norm).map_err(|e| format!("cannot create vault dir '{norm}': {e}"))?;
+        norm
+    };
     let mut st = load();
-    st.vault_dir = Some(norm);
+    st.vault_dir = Some(target);
     if let Some(d) = ttl_days {
         st.default_ttl_days = d.max(1);
     }
@@ -272,7 +330,8 @@ fn make_item_id(ts: u64, src: &Path) -> String {
     format!("{ts}-{slug}")
 }
 
-/// Offload `src` into the configured vault with a TTL in days.
+/// Offload `src` into the configured vault (local/mounted dir or `rclone` remote)
+/// with a TTL in days.
 pub fn put(
     src: &Path,
     size: u64,
@@ -284,26 +343,45 @@ pub fn put(
     let canon = fs::canonicalize(src).map_err(|e| format!("{}: {e}", src.display()))?;
     let mut st = load();
     let Some(vault_dir) = st.vault_dir.clone() else {
-        return Err("vault not configured yet: run `hog vault config --path <dir> --ttl 7`".into());
+        return Err("vault not configured yet: run `hog vault config --path <dir|remote:dir> --ttl 7`".into());
     };
-    fs::create_dir_all(&vault_dir).map_err(|e| format!("vault dir unavailable: {e}"))?;
     let now = history::now();
     let ttl = ttl_days.unwrap_or(st.default_ttl_days).max(1);
     let mut id = make_item_id(now, &canon);
-    let mut dst = PathBuf::from(&vault_dir).join(&id);
-    let mut suffix = 1u32;
-    while dst.exists() {
-        id = format!("{}-{suffix}", make_item_id(now, &canon));
-        dst = PathBuf::from(&vault_dir).join(&id);
-        suffix += 1;
-    }
-
-    move_path(&canon, &dst)?;
+    let vault_path_str = if is_rclone_remote(&vault_dir) {
+        let mut suffix = 1u32;
+        while st.items.iter().any(|i| i.id == id) {
+            id = format!("{}-{suffix}", make_item_id(now, &canon));
+            suffix += 1;
+        }
+        let dst = rclone_join(&vault_dir, &id);
+        let src_s = canon.display().to_string();
+        // Copy first, verify success, then delete local source so a failed upload never loses data.
+        if canon.is_dir() {
+            run_rclone(&["copy", &src_s, &dst])?;
+            fs::remove_dir_all(&canon).map_err(|e| format!("uploaded to {dst}, but failed removing local dir: {e}"))?;
+        } else {
+            run_rclone(&["copyto", &src_s, &dst])?;
+            fs::remove_file(&canon).map_err(|e| format!("uploaded to {dst}, but failed removing local file: {e}"))?;
+        }
+        dst
+    } else {
+        fs::create_dir_all(&vault_dir).map_err(|e| format!("vault dir unavailable: {e}"))?;
+        let mut dst = PathBuf::from(&vault_dir).join(&id);
+        let mut suffix = 1u32;
+        while dst.exists() {
+            id = format!("{}-{suffix}", make_item_id(now, &canon));
+            dst = PathBuf::from(&vault_dir).join(&id);
+            suffix += 1;
+        }
+        move_path(&canon, &dst)?;
+        dst.display().to_string()
+    };
 
     let item = VaultItem {
         id,
         original_path: canon.display().to_string(),
-        vault_path: dst.display().to_string(),
+        vault_path: vault_path_str,
         size,
         backed_up_at: now,
         expires_at: now.saturating_add(ttl.saturating_mul(86400)),
@@ -327,11 +405,24 @@ pub fn restore(id: &str, protect: bool) -> Result<(VaultItem, Option<Rule>), Str
     if orig.exists() {
         return Err(format!("destination '{}' already exists; move or remove it first", item.original_path));
     }
-    let vp = Path::new(&item.vault_path);
-    if !vp.exists() {
-        return Err(format!("vault backup '{}' is missing on disk", item.vault_path));
+    if is_rclone_remote(&item.vault_path) {
+        if let Some(parent) = orig.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create parent failed: {e}"))?;
+        }
+        // Try directory copy first; if it's a single file, copyto handles it.
+        if run_rclone(&["copy", &item.vault_path, &item.original_path]).is_err() {
+            run_rclone(&["copyto", &item.vault_path, &item.original_path])?;
+        }
+        // Remove remote copy after successful download.
+        let _ = run_rclone(&["purge", &item.vault_path])
+            .or_else(|_| run_rclone(&["deletefile", &item.vault_path]));
+    } else {
+        let vp = Path::new(&item.vault_path);
+        if !vp.exists() {
+            return Err(format!("vault backup '{}' is missing on disk", item.vault_path));
+        }
+        move_path(vp, orig)?;
     }
-    move_path(vp, orig)?;
     st.items.remove(idx);
     save(&st).map_err(|e| e.to_string())?;
 
@@ -384,13 +475,19 @@ pub fn expire(apply: bool) -> Result<Vec<ExpireResult>, String> {
             remaining.push(item);
             continue;
         }
-        let vp = Path::new(&item.vault_path);
-        let res = if !vp.exists() {
-            Ok(())
-        } else if vp.is_dir() {
-            fs::remove_dir_all(vp)
+        let res: Result<(), String> = if is_rclone_remote(&item.vault_path) {
+            run_rclone(&["purge", &item.vault_path])
+                .or_else(|_| run_rclone(&["deletefile", &item.vault_path]))
         } else {
-            fs::remove_file(vp)
+            let vp = Path::new(&item.vault_path);
+            let r = if !vp.exists() {
+                Ok(())
+            } else if vp.is_dir() {
+                fs::remove_dir_all(vp)
+            } else {
+                fs::remove_file(vp)
+            };
+            r.map_err(|e| e.to_string())
         };
         match res {
             Ok(()) => {
@@ -460,5 +557,13 @@ mod tests {
         assert!(load().items.is_empty());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detects_rclone_remotes() {
+        assert!(is_rclone_remote("gdrive:hog-vault"));
+        assert!(is_rclone_remote("s3:my-bucket/hog-vault"));
+        assert!(!is_rclone_remote("/Users/alice/hog-vault"));
+        assert!(!is_rclone_remote("./local:dir"));
     }
 }

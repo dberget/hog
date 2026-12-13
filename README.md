@@ -190,11 +190,12 @@ hog rule rm global--target
 For questionable files you *think* you don't need—but want a safety net for—configure a vault directory (such as your Google Drive mount, iCloud Drive, or an external drive) with a TTL (default 7 days):
 
 ```bash
-# Auto-discover mounted Google Drive, iCloud, Dropbox, OneDrive, or external drives
+# Auto-discover mounted cloud storage, rclone remotes (gdrive:, s3:, ...), or external drives
 hog vault discover
 
-# Point hog at any discovered or custom folder with a 7-day retention window
-hog vault config --path "~/Library/CloudStorage/GoogleDrive-you@gmail.com/My Drive/hog-vault" --ttl 7
+# Point hog at any local/mounted folder OR rclone remote with a 7-day retention window
+hog vault config --path "gdrive:hog-vault" --ttl 7
+# or: hog vault config --path "~/Library/CloudStorage/GoogleDrive-you@gmail.com/My Drive/hog-vault" --ttl 7
 
 # Offload a questionable folder manually (cross-volume copy-verify-delete)
 hog vault put ~/code/my-project/old-exports --note "Old build exports"

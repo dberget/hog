@@ -64,8 +64,8 @@ Pass `--project` to store the rule in `<scope>/.hogrules.json` instead of global
 For questionable files the user isn't 100% sure about deleting, offload them to their configured vault (e.g. Google Drive) with a 7-day TTL:
 
 ```bash
-hog vault discover --json       # find mounted Google Drive, iCloud, Dropbox, OneDrive, external drives
-hog vault config --path '<dir>' --ttl 7 --json
+hog vault discover --json       # find rclone remotes (gdrive:, s3:), cloud mounts, external drives
+hog vault config --path '<dir|remote:dir>' --ttl 7 --json
 hog vault put '<path>' --ttl 7 --note '<why>' --json
 hog vault list --json
 hog vault restore <id> --json   # pulls back to original path and adds a `keep` rule
