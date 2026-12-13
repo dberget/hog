@@ -1,21 +1,22 @@
 //! Directory listing. On macOS this uses getattrlistbulk(2): one syscall
-//! returns names, types and sizes for many entries at once, so there is no
-//! per-file lstat. Elsewhere it falls back to readdir + fstatat.
+//! returns names, types, entry counts and sizes for many entries at once, so
+//! there is no per-file lstat. Elsewhere it falls back to readdir + fstatat.
 
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::os::fd::RawFd;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind { File, Dir, Other }
 
-pub struct Entry {
-    pub name: CString,
+pub struct Entry<'a> {
+    pub name: &'a CStr,
     pub kind: Kind,
     pub dev: u64,
     pub ino: u64,
     pub nlink: u32,
-    pub alloc: u64,  // bytes allocated on disk
-    pub len: u64,    // apparent size
+    pub size: u64, // allocated bytes (or apparent bytes when apparent=true)
+    /// Number of entries inside a directory (excluding . and ..), when known.
+    pub dir_entries: Option<u32>,
 }
 
 /// Open `name` relative to the directory fd `parent` (or an absolute/relative
@@ -40,6 +41,7 @@ mod imp {
     const CMN_FILEID: u32 = 0x0200_0000;
     const CMN_ERROR: u32 = 0x2000_0000;
     const CMN_RETURNED: u32 = 0x8000_0000;
+    const DIR_ENTRYCOUNT: u32 = 0x0000_0002;
     const DIR_ALLOCSIZE: u32 = 0x0000_0008;
     const FILE_LINKCOUNT: u32 = 0x0000_0001;
     const FILE_TOTALSIZE: u32 = 0x0000_0002;
@@ -58,24 +60,31 @@ mod imp {
     }
 
     /// Calls `f` for every entry in the directory open at `fd`.
+    /// When `expected` is `Some(k)`, skips the trailing EOF syscall once all `k`
+    /// entries have been read comfortably within the buffer.
     /// Returns false if the listing failed.
-    pub fn list(fd: RawFd, mut f: impl FnMut(Entry)) -> bool {
+    pub fn list(fd: RawFd, apparent: bool, expected: Option<u32>, mut f: impl FnMut(Entry<'_>)) -> bool {
         let al = AttrList {
             bitmapcount: ATTR_BIT_MAP_COUNT, reserved: 0,
             commonattr: CMN_RETURNED | CMN_ERROR | CMN_NAME | CMN_DEVID | CMN_OBJTYPE | CMN_FILEID,
-            volattr: 0, dirattr: DIR_ALLOCSIZE,
-            fileattr: FILE_LINKCOUNT | FILE_TOTALSIZE | FILE_ALLOCSIZE, forkattr: 0,
+            volattr: 0,
+            dirattr: DIR_ENTRYCOUNT | if apparent { 0 } else { DIR_ALLOCSIZE },
+            fileattr: FILE_LINKCOUNT | if apparent { FILE_TOTALSIZE } else { FILE_ALLOCSIZE },
+            forkattr: 0,
         };
         BUF.with(|b| {
             let mut buf = b.borrow_mut();
+            let buf_len = buf.len();
+            let mut seen: u32 = 0;
             loop {
                 let n = unsafe {
                     libc::getattrlistbulk(fd, &al as *const _ as *mut libc::c_void,
-                        buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
+                        buf.as_mut_ptr() as *mut libc::c_void, buf_len, 0)
                 };
                 if n < 0 { return false; }
                 if n == 0 { return true; }
-                let mut p = buf.as_ptr();
+                let base = buf.as_ptr();
+                let mut p = base;
                 for _ in 0..n {
                     unsafe {
                         let entry_len = rd(p as *const u32) as usize;
@@ -87,10 +96,10 @@ mod imp {
                         q = q.add(20);
                         let mut err = 0u32;
                         if r_cmn & CMN_ERROR != 0 { err = rd(q as *const u32); q = q.add(4); }
-                        let mut name = CString::default();
+                        let mut name = CStr::from_bytes_with_nul_unchecked(b"\0");
                         if r_cmn & CMN_NAME != 0 {
                             let off = rd(q as *const i32) as isize;
-                            name = CStr::from_ptr(q.offset(off) as *const libc::c_char).to_owned();
+                            name = CStr::from_ptr(q.offset(off) as *const libc::c_char);
                             q = q.add(8);
                         }
                         let mut dev = 0u64;
@@ -100,15 +109,23 @@ mod imp {
                         let mut ino = 0u64;
                         if r_cmn & CMN_FILEID != 0 { ino = rd(q as *const u64); q = q.add(8); }
                         let mut e = Entry {
-                            name, dev, ino, nlink: 1, alloc: 0, len: 0,
+                            name, dev, ino, nlink: 1, size: 0, dir_entries: None,
                             kind: match objtype { VREG => Kind::File, VDIR => Kind::Dir, _ => Kind::Other },
                         };
-                        if r_dir & DIR_ALLOCSIZE != 0 { e.alloc = rd(q as *const u64); q = q.add(8); }
+                        if r_dir & DIR_ENTRYCOUNT != 0 { e.dir_entries = Some(rd(q as *const u32)); q = q.add(4); }
+                        if r_dir & DIR_ALLOCSIZE != 0 { e.size = rd(q as *const u64); q = q.add(8); }
                         if r_file & FILE_LINKCOUNT != 0 { e.nlink = rd(q as *const u32); q = q.add(4); }
-                        if r_file & FILE_TOTALSIZE != 0 { e.len = rd(q as *const u64); q = q.add(8); }
-                        if r_file & FILE_ALLOCSIZE != 0 { e.alloc = rd(q as *const u64); }
-                        if err == 0 && !e.name.is_empty() { f(e); }
+                        if r_file & FILE_TOTALSIZE != 0 { e.size = rd(q as *const u64); q = q.add(8); }
+                        if r_file & FILE_ALLOCSIZE != 0 { e.size = rd(q as *const u64); }
+                        if err == 0 && !e.name.to_bytes().is_empty() { f(e); }
                         p = p.add(entry_len);
+                    }
+                }
+                seen = seen.saturating_add(n as u32);
+                let used = unsafe { p.offset_from(base) as usize };
+                if let Some(exp) = expected {
+                    if seen >= exp && used < buf_len / 2 {
+                        return true;
                     }
                 }
             }
@@ -119,9 +136,8 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use super::*;
-    use std::os::unix::ffi::OsStrExt;
 
-    pub fn list(fd: RawFd, mut f: impl FnMut(Entry)) -> bool {
+    pub fn list(fd: RawFd, apparent: bool, _expected: Option<u32>, mut f: impl FnMut(Entry<'_>)) -> bool {
         // Read entries via /proc-free fdopendir on a dup so the caller keeps fd.
         let dfd = unsafe { libc::dup(fd) };
         if dfd < 0 { return false; }
@@ -136,12 +152,12 @@ mod imp {
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             if unsafe { libc::fstatat(fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 { continue; }
             let fmt = st.st_mode & libc::S_IFMT;
-            let _ = std::ffi::OsStr::from_bytes(b);
             f(Entry {
-                name: name.to_owned(),
+                name,
                 kind: if fmt == libc::S_IFDIR { Kind::Dir } else if fmt == libc::S_IFREG { Kind::File } else { Kind::Other },
                 dev: st.st_dev as u64, ino: st.st_ino as u64, nlink: st.st_nlink as u32,
-                alloc: st.st_blocks as u64 * 512, len: st.st_size as u64,
+                size: if apparent { st.st_size as u64 } else { st.st_blocks as u64 * 512 },
+                dir_entries: None,
             });
         }
         unsafe { libc::closedir(dir) };

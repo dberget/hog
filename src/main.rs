@@ -1,28 +1,52 @@
-//! hog: find what is eating your disk, fast.
+//! hog: self-learning, agent-friendly disk space CLI.
 //!
-//! Walks a directory tree in parallel (one rayon task per directory),
-//! measures allocated size (st_blocks * 512, same as `du`), never follows
-//! symlinks, counts hard-linked files once, and by default stays on one
-//! filesystem. Prints a sorted tree of the biggest folders plus the
-//! biggest single files.
+//! Walks directory trees in parallel (getattrlistbulk on macOS), remembers
+//! folder sizes and cleanup history across runs, learns recurring hotspots,
+//! and enforces per-project / per-folder rules that agents can query and
+//! update based on user preferences.
 
-use clap::Parser;
+use clap::{Args as ClapArgs, Parser, Subcommand};
 use rayon::prelude::*;
 use std::collections::HashSet;
-mod history;
-mod scan;
-use scan::Kind;
-use std::ffi::CString;
+use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
+mod checks;
+mod history;
+mod json;
+mod rules;
+mod scan;
+
+use json::Val;
+use rules::{Action, Decision, Rule};
+use scan::Kind;
+
 #[derive(Parser)]
-#[command(version, about = "Find what is taking up disk space, fast")]
-struct Args {
+#[command(
+    version,
+    about = "Self-learning disk space CLI with per-folder rules for humans and agents",
+    args_conflicts_with_subcommands = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+
+    #[command(flatten)]
+    scan: ScanArgs,
+
+    /// Output machine-readable JSON (for agents and scripts)
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+#[derive(ClapArgs, Clone)]
+struct ScanArgs {
     /// Folders to scan (default: current folder)
     paths: Vec<PathBuf>,
     /// How many folder levels to print
@@ -54,6 +78,147 @@ struct Args {
     apparent: bool,
 }
 
+#[derive(Subcommand)]
+enum Cmd {
+    /// Re-measure learned hotspots and rule targets
+    Hot {
+        /// Most hotspots to show
+        #[arg(short = 'n', long, default_value_t = 20)]
+        top: usize,
+        /// Minimum size to include (e.g. 256M, 1G)
+        #[arg(short, long, default_value = "256M", value_parser = parse_size)]
+        min: u64,
+        /// Don't record this measurement in hog's history
+        #[arg(long)]
+        no_save: bool,
+        /// Cross into other mounted filesystems
+        #[arg(short = 'x', long)]
+        cross_mounts: bool,
+        /// Use apparent size instead of allocated size
+        #[arg(short, long)]
+        apparent: bool,
+    },
+    /// Run built-in checks for common bloat (Chrome Service Worker bug, Xcode, Electron, package caches, etc.)
+    Check {
+        /// Hide checks smaller than this (e.g. 50M, 500M)
+        #[arg(short, long, default_value = "50M", value_parser = parse_size)]
+        min: u64,
+        /// Filter by category: browser, electron, xcode, packages, containers, ai, system
+        #[arg(short, long)]
+        category: Option<String>,
+        /// Don't record measured sizes in hog's history
+        #[arg(long)]
+        no_save: bool,
+    },
+    /// Manage per-project and per-folder rules (for users and agents)
+    Rule {
+        #[command(subcommand)]
+        action: RuleCmd,
+    },
+    /// Evaluate folders or hotspots against rules and show what can be cleaned vs needs user input
+    Plan {
+        /// Folders to scan (omit with --hot to check learned hotspots)
+        paths: Vec<PathBuf>,
+        /// Evaluate learned hotspots instead of doing a full scan
+        #[arg(long)]
+        hot: bool,
+        /// Minimum size to consider (e.g. 100M, 500M)
+        #[arg(short, long, default_value = "100M", value_parser = parse_size)]
+        min: u64,
+        /// Maximum hotspots to check when --hot is set
+        #[arg(short = 'n', long, default_value_t = 25)]
+        top: usize,
+        /// Cross into other mounted filesystems
+        #[arg(short = 'x', long)]
+        cross_mounts: bool,
+    },
+    /// Clean folders matched by `clean` or `run` rules (dry-run unless --apply is passed)
+    Clean {
+        /// Folders to scan (omit with --hot to check learned hotspots)
+        paths: Vec<PathBuf>,
+        /// Evaluate learned hotspots instead of doing a full scan
+        #[arg(long)]
+        hot: bool,
+        /// Actually delete / run commands (default is dry-run)
+        #[arg(long)]
+        apply: bool,
+        /// Only apply a specific rule ID
+        #[arg(long)]
+        id: Option<String>,
+        /// Minimum size to consider
+        #[arg(short, long, default_value = "100M", value_parser = parse_size)]
+        min: u64,
+        /// Maximum hotspots to check when --hot is set
+        #[arg(short = 'n', long, default_value_t = 25)]
+        top: usize,
+        /// Cross into other mounted filesystems
+        #[arg(short = 'x', long)]
+        cross_mounts: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RuleCmd {
+    /// List configured rules
+    List {
+        /// Optional folder path to also include project-local .hogrules.json
+        #[arg(long)]
+        scope: Option<PathBuf>,
+    },
+    /// Add or update a rule (agents call this after the user decides how to handle a folder)
+    Set {
+        /// Project/folder path prefix, or "*" for global
+        #[arg(long, default_value = "*")]
+        scope: String,
+        /// Folder/file name (e.g. target), relative subpath (e.g. web/out/raw), glob (*.tif), or "*"
+        #[arg(long)]
+        pattern: String,
+        /// Action: keep, clean, ask, ignore, or run
+        #[arg(long, value_parser = Action::parse)]
+        action: Action,
+        /// Shell command to execute when --action run (runs with cwd = matched folder)
+        #[arg(long)]
+        cmd: Option<String>,
+        /// Only trigger clean/run when folder is at least this size (e.g. 2G, 500M)
+        #[arg(long, value_parser = parse_size)]
+        max_size: Option<u64>,
+        /// Only trigger clean/run when untouched for at least this many days
+        #[arg(long)]
+        max_age: Option<u64>,
+        /// Reason or user preference (e.g. "User wants to keep raw GIS datasets")
+        #[arg(long, default_value = "")]
+        note: String,
+        /// Optional explicit rule ID (auto-generated from scope+pattern if omitted)
+        #[arg(long)]
+        id: Option<String>,
+        /// Who created this rule: agent, user, learned
+        #[arg(long, default_value = "agent")]
+        source: String,
+        /// Save into <scope>/.hogrules.json instead of global rules.json
+        #[arg(long)]
+        project: bool,
+    },
+    /// Remove a rule by ID
+    Rm {
+        /// Rule ID to remove
+        id: String,
+        /// Remove from <dir>/.hogrules.json instead of global rules.json
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Test which rule matches a path and what decision it produces
+    Match {
+        /// Path to test
+        path: PathBuf,
+        /// Optional simulated size (e.g. 2G)
+        #[arg(long, value_parser = parse_size)]
+        size: Option<u64>,
+        /// Optional simulated age in days
+        #[arg(long)]
+        age: Option<u64>,
+    },
+}
+
 struct Node {
     name: String,
     size: u64,
@@ -62,85 +227,191 @@ struct Node {
 }
 
 /// Folder names that are usually build output, dependencies or caches.
-/// hog only reports them; whether one is safe to delete still needs checking.
 const KINDS: &[&str] = &[
     "node_modules", "target", ".git", ".next", ".venv", "venv", "__pycache__",
     "dist", "build", "out", ".cache", "Caches", "DerivedData", ".gradle",
     ".turbo", ".parcel-cache", "Pods", "worktrees", ".terraform", "_build", "deps",
 ];
 
+const LINK_SHARDS: usize = 64;
+
 struct Ctx {
     dev: u64,
     cross: bool,
     apparent: bool,
     min_file: u64,
-    seen_links: Mutex<HashSet<(u64, u64)>>,
+    keep_depth: usize,
+    keep_min: u64,
+    track_kinds: bool,
+    seen_links: [Mutex<HashSet<(u64, u64)>>; LINK_SHARDS],
     big_files: Mutex<Vec<(u64, PathBuf)>>,
     kinds: Mutex<Vec<(&'static str, u64, PathBuf)>>,
     errors: AtomicU64,
 }
 
+/// Zero-allocation stack linked-list of path segments, materialized only for
+/// big files or matched kind folders.
+struct PathSeg<'a> {
+    parent: Option<&'a PathSeg<'a>>,
+    name: &'a [u8],
+}
+
+impl<'a> PathSeg<'a> {
+    fn to_path_buf(&self, extra: Option<&[u8]>) -> PathBuf {
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(16);
+        let mut cur = Some(self);
+        while let Some(seg) = cur {
+            parts.push(seg.name);
+            cur = seg.parent;
+        }
+        let mut p = PathBuf::new();
+        for part in parts.into_iter().rev() {
+            p.push(OsStr::from_bytes(part));
+        }
+        if let Some(e) = extra {
+            p.push(OsStr::from_bytes(e));
+        }
+        p
+    }
+}
+
 /// Scans the directory open at `fd` (which this function closes).
-fn walk(fd: RawFd, path: PathBuf, name: String, in_kind: bool, ctx: &Ctx) -> Node {
+fn walk(
+    fd: RawFd,
+    seg: &PathSeg<'_>,
+    level: usize,
+    in_kind: bool,
+    expected: Option<u32>,
+    ctx: &Ctx,
+) -> (u64, u64, Vec<Node>) {
     let mut size = 0u64;
     let mut count = 0u64;
-    let mut subdirs: Vec<CString> = Vec::new();
-    let ok = scan::list(fd, |e| {
-        let s = if ctx.apparent { e.len } else { e.alloc };
+    let mut dir_buf: Vec<u8> = Vec::new();
+    let mut subdirs: Vec<(usize, usize, Option<u32>)> = Vec::new();
+    let ok = scan::list(fd, ctx.apparent, expected, |e| {
+        let s = e.size;
         match e.kind {
             Kind::Dir => {
-                if ctx.cross || e.dev == ctx.dev { subdirs.push(e.name); }
                 size += s;
+                if (ctx.cross || e.dev == ctx.dev) && e.dir_entries != Some(0) {
+                    let bytes = e.name.to_bytes_with_nul();
+                    let start = dir_buf.len();
+                    dir_buf.extend_from_slice(bytes);
+                    subdirs.push((start, dir_buf.len(), e.dir_entries));
+                }
             }
             _ => {
-                if e.nlink > 1 && !ctx.seen_links.lock().unwrap().insert((e.dev, e.ino)) {
-                    return; // hard link already counted
+                if e.nlink > 1 {
+                    let shard = (e.ino as usize) & (LINK_SHARDS - 1);
+                    if !ctx.seen_links[shard].lock().unwrap().insert((e.dev, e.ino)) {
+                        return;
+                    }
                 }
                 size += s;
                 count += 1;
                 if ctx.min_file > 0 && s >= ctx.min_file {
-                    let n = std::ffi::OsStr::from_bytes(e.name.as_bytes());
-                    ctx.big_files.lock().unwrap().push((s, path.join(n)));
+                    let p = seg.to_path_buf(Some(e.name.to_bytes()));
+                    ctx.big_files.lock().unwrap().push((s, p));
                 }
             }
         }
     });
     if !ok { ctx.errors.fetch_add(1, Ordering::Relaxed); }
-    let mut children: Vec<Node> = subdirs
-        .into_par_iter()
-        .filter_map(|c| {
-            let n = String::from_utf8_lossy(c.as_bytes()).into_owned();
-            let child_path = path.join(std::ffi::OsStr::from_bytes(c.as_bytes()));
-            match scan::open_dir(fd, &c) {
-                Some(cfd) => {
-                    let kind = if in_kind { None } else { KINDS.iter().find(|k| **k == n).copied() };
-                    let node = walk(cfd, child_path.clone(), n, in_kind || kind.is_some(), ctx);
-                    if let Some(k) = kind {
-                        ctx.kinds.lock().unwrap().push((k, node.size, child_path));
-                    }
-                    Some(node)
-                }
-                None => { ctx.errors.fetch_add(1, Ordering::Relaxed); None }
+
+    let mut children: Vec<Node> = Vec::new();
+    if subdirs.is_empty() {
+        unsafe { libc::close(fd) };
+    } else if subdirs.len() == 1 {
+        let (start, end, exp) = subdirs[0];
+        let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&dir_buf[start..end]) };
+        let cfd = scan::open_dir(fd, cstr);
+        unsafe { libc::close(fd) };
+        if let Some(cfd) = cfd {
+            let name_bytes = &dir_buf[start..end - 1];
+            let kind = if !ctx.track_kinds || in_kind {
+                None
+            } else {
+                std::str::from_utf8(name_bytes)
+                    .ok()
+                    .and_then(|n| KINDS.iter().find(|k| **k == n).copied())
+            };
+            let child_seg = PathSeg { parent: Some(seg), name: name_bytes };
+            let (cs, cc, cch) = walk(cfd, &child_seg, level + 1, in_kind || kind.is_some(), exp, ctx);
+            if let Some(k) = kind {
+                ctx.kinds.lock().unwrap().push((k, cs, child_seg.to_path_buf(None)));
             }
-        })
-        .collect();
-    unsafe { libc::close(fd) };
-    for c in &children {
-        size += c.size;
-        count += c.count;
+            size += cs;
+            count += cc;
+            if level < ctx.keep_depth || cs >= ctx.keep_min {
+                children.push(Node {
+                    name: String::from_utf8_lossy(name_bytes).into_owned(),
+                    size: cs,
+                    count: cc,
+                    children: cch,
+                });
+            }
+        } else {
+            ctx.errors.fetch_add(1, Ordering::Relaxed);
+        }
+    } else {
+        let results: Vec<(u64, u64, Option<Node>)> = subdirs
+            .par_iter()
+            .filter_map(|&(start, end, exp)| {
+                let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&dir_buf[start..end]) };
+                let cfd = match scan::open_dir(fd, cstr) {
+                    Some(cfd) => cfd,
+                    None => { ctx.errors.fetch_add(1, Ordering::Relaxed); return None; }
+                };
+                let name_bytes = &dir_buf[start..end - 1];
+                let kind = if !ctx.track_kinds || in_kind {
+                    None
+                } else {
+                    std::str::from_utf8(name_bytes)
+                        .ok()
+                        .and_then(|n| KINDS.iter().find(|k| **k == n).copied())
+                };
+                let child_seg = PathSeg { parent: Some(seg), name: name_bytes };
+                let (cs, cc, cch) = walk(cfd, &child_seg, level + 1, in_kind || kind.is_some(), exp, ctx);
+                if let Some(k) = kind {
+                    ctx.kinds.lock().unwrap().push((k, cs, child_seg.to_path_buf(None)));
+                }
+                let node = if level < ctx.keep_depth || cs >= ctx.keep_min {
+                    Some(Node {
+                        name: String::from_utf8_lossy(name_bytes).into_owned(),
+                        size: cs,
+                        count: cc,
+                        children: cch,
+                    })
+                } else {
+                    None
+                };
+                Some((cs, cc, node))
+            })
+            .collect();
+        unsafe { libc::close(fd) };
+        for (cs, cc, node) in results {
+            size += cs;
+            count += cc;
+            if let Some(n) = node {
+                children.push(n);
+            }
+        }
+        if children.len() > 1 {
+            children.sort_unstable_by(|a, b| b.size.cmp(&a.size));
+        }
     }
-    children.sort_unstable_by(|a, b| b.size.cmp(&a.size));
-    Node { name, size, count, children }
+    (size, count, children)
 }
 
 fn parse_size(s: &str) -> Result<u64, String> {
     let s = s.trim().to_uppercase();
+    let s = s.strip_suffix('B').unwrap_or(&s);
     let (num, mult) = match s.chars().last() {
         Some('K') => (&s[..s.len() - 1], 1u64 << 10),
         Some('M') => (&s[..s.len() - 1], 1 << 20),
         Some('G') => (&s[..s.len() - 1], 1 << 30),
         Some('T') => (&s[..s.len() - 1], 1 << 40),
-        _ => (&s[..], 1),
+        _ => (s, 1),
     };
     num.parse::<f64>().map(|n| (n * mult as f64) as u64).map_err(|e| e.to_string())
 }
@@ -168,7 +439,6 @@ fn join(base: &str, name: &str) -> String {
     if base.ends_with('/') { format!("{base}{name}") } else { format!("{base}/{name}") }
 }
 
-/// Size change of `path` since the previous snapshot ("" if none or tiny).
 fn change(prev: Option<&history::Snap>, path: &str, size: u64) -> String {
     match prev {
         Some(p) => delta(size as i64 - *p.sizes.get(path).unwrap_or(&0) as i64),
@@ -176,11 +446,11 @@ fn change(prev: Option<&history::Snap>, path: &str, size: u64) -> String {
     }
 }
 
-fn print_tree(n: &Node, path: &str, a: &Args, prev: Option<&history::Snap>, prefix: &str, level: usize) {
+fn print_tree(n: &Node, path: &str, a: &ScanArgs, prev: Option<&history::Snap>, prefix: &str, level: usize) {
     if level >= a.depth { return; }
     let shown: Vec<&Node> = n.children.iter().filter(|c| c.size >= a.min).take(a.top).collect();
     let rest: u64 = n.children.iter().skip(shown.len()).map(|c| c.size).sum::<u64>()
-        + n.size - n.children.iter().map(|c| c.size).sum::<u64>(); // + loose files
+        + n.size - n.children.iter().map(|c| c.size).sum::<u64>();
     let others = n.children.len() - shown.len();
     for (i, c) in shown.iter().enumerate() {
         let last = i == shown.len() - 1 && rest < a.min;
@@ -199,7 +469,6 @@ fn print_tree(n: &Node, path: &str, a: &Args, prev: Option<&history::Snap>, pref
     }
 }
 
-/// Every folder at least RECORD_MIN big, with its absolute path.
 fn flatten(n: &Node, path: &str, out: &mut Vec<(String, u64)>) {
     if n.size < history::RECORD_MIN { return; }
     out.push((path.to_string(), n.size));
@@ -216,16 +485,17 @@ fn ago(ts: u64) -> String {
     }
 }
 
-fn new_ctx(a: &Args, dev: u64, files: bool) -> Ctx {
+fn new_ctx(dev: u64, cross: bool, apparent: bool, min_file: u64, keep_depth: usize, keep_min: u64, track_kinds: bool) -> Ctx {
     Ctx {
-        dev, cross: a.cross_mounts, apparent: a.apparent,
-        min_file: if files && a.files > 0 { a.min } else { 0 },
-        seen_links: Mutex::new(HashSet::new()), big_files: Mutex::new(Vec::new()),
-        kinds: Mutex::new(Vec::new()), errors: AtomicU64::new(0),
+        dev, cross, apparent, min_file, keep_depth, keep_min, track_kinds,
+        seen_links: std::array::from_fn(|_| Mutex::new(HashSet::new())),
+        big_files: Mutex::new(Vec::new()),
+        kinds: Mutex::new(Vec::new()),
+        errors: AtomicU64::new(0),
     }
 }
 
-fn open_root(root: &std::path::Path) -> Option<(RawFd, u64)> {
+fn open_root(root: &Path) -> Option<(RawFd, u64)> {
     let c = CString::new(root.as_os_str().as_bytes()).ok()?;
     let fd = scan::open_dir(libc::AT_FDCWD, &c)?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -233,57 +503,575 @@ fn open_root(root: &std::path::Path) -> Option<(RawFd, u64)> {
     Some((fd, st.st_dev as u32 as u64))
 }
 
-/// `--hot`: re-measure only the folders hog has learned are big or growing.
-fn hot(a: &Args) {
-    let spots = history::hotspots(a.top.max(20), a.min.max(256 << 20));
-    if spots.is_empty() {
-        println!("hog has nothing learned yet: run a normal scan first (e.g. `hog ~`).");
-        return;
+fn measure_path(path: &Path, cross: bool, apparent: bool) -> Option<u64> {
+    if path.is_file() {
+        let md = std::fs::metadata(path).ok()?;
+        return Some(md.len());
     }
-    let t = Instant::now();
-    let results: Vec<(usize, Option<u64>)> = spots.par_iter().enumerate().map(|(i, s)| {
-        let r = open_root(std::path::Path::new(&s.path)).map(|(fd, dev)| {
-            let ctx = new_ctx(a, dev, false);
-            walk(fd, PathBuf::from(&s.path), String::new(), true, &ctx).size
-        });
-        (i, r)
-    }).collect();
-    println!("\nLearned hotspots, re-measured in {:.2}s:", t.elapsed().as_secs_f64());
-    println!("{:>7} {:>8} {:>11} {:>7}  {}", "now", "vs last", "trend/week", "seen", "folder");
-    let mut save = Vec::new();
-    for (i, now) in results {
-        let s = &spots[i];
-        match now {
-            Some(n) => {
-                println!("{:>7} {:>8} {:>11} {:>6}x  {}", human(n), delta(n as i64 - s.last as i64),
-                    delta(s.rate() as i64), s.seen, s.path);
-                save.push((s.path.clone(), n));
-            }
-            None => println!("{:>7} {:>8} {:>11} {:>6}x  {}  (gone, last seen {})",
-                "-", "", "", s.seen, s.path, ago(s.last_ts)),
-        }
-    }
-    if !a.no_save { let _ = history::save("(hot)", history::now(), &save); }
+    let (fd, dev) = open_root(path)?;
+    let ctx = new_ctx(dev, cross, apparent, 0, 0, u64::MAX, false);
+    let seg = PathSeg { parent: None, name: path.as_os_str().as_bytes() };
+    Some(walk(fd, &seg, 0, true, None, &ctx).0)
 }
 
-fn main() {
-    let a = Args::parse();
-    // Each in-flight directory holds an fd; lift the soft limit as far as allowed.
-    unsafe {
-        let mut r: libc::rlimit = std::mem::zeroed();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
-            r.rlim_cur = r.rlim_max.min(1 << 20);
-            if libc::setrlimit(libc::RLIMIT_NOFILE, &r) != 0 { r.rlim_cur = 10240; libc::setrlimit(libc::RLIMIT_NOFILE, &r); }
+fn suggest_rule_cmd(path: &str) -> String {
+    let p = Path::new(path);
+    let parent = p.parent().map(|x| x.display().to_string()).unwrap_or_else(|| "*".into());
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("*");
+    format!("hog rule set --scope '{}' --pattern '{}' --action <keep|clean|ask|ignore> --note '<why>'", parent, name)
+}
+
+/// Built-in smart bloat checks (Chrome Service Worker bug, Xcode, Electron, caches, etc.).
+fn run_check(min: u64, category: Option<&str>, no_save: bool, as_json: bool) {
+    let t = Instant::now();
+    let discovered: Vec<checks::ResolvedCheck> = checks::discover_all()
+        .into_iter()
+        .filter(|c| category.is_none_or(|cat| c.def.category.eq_ignore_ascii_case(cat)))
+        .collect();
+    let all_rules = rules::load_global();
+
+    let mut measured: Vec<(checks::ResolvedCheck, u64, Option<u64>)> = discovered
+        .into_par_iter()
+        .filter_map(|rc| {
+            let sz = measure_path(&rc.path, false, false)?;
+            if sz < min { return None; }
+            let ps = rc.path.display().to_string();
+            let age = history::age_days(&ps);
+            Some((rc, sz, age))
+        })
+        .collect();
+    measured.sort_by(|a, b| b.1.cmp(&a.1));
+    let elapsed = t.elapsed().as_secs_f64();
+
+    let mut save = Vec::new();
+    let mut json_items = Vec::new();
+    let mut total = 0u64;
+    let mut safe_total = 0u64;
+
+    if !as_json {
+        if measured.is_empty() {
+            println!("No known bloat spots >= {} found ({:.2}s).", human(min), elapsed);
+        } else {
+            println!("\nBuilt-in bloat checks, measured in {:.2}s:", elapsed);
+            println!("{:>7} {:<8} {:<10} {:<24} {}", "size", "safety", "category", "check", "path");
         }
     }
-    // The work is almost all kernel time in metadata calls; oversubscribing
-    // threads keeps more requests in flight and measurably helps on APFS.
-    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
-        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
-        let _ = rayon::ThreadPoolBuilder::new().num_threads((n * 2).max(16)).build_global();
+
+    for (rc, sz, age) in &measured {
+        let ps = rc.path.display().to_string();
+        let ev = rules::evaluate(&all_rules, &ps, *sz, *age);
+        if ev.decision == Decision::Ignored { continue; }
+        total += *sz;
+        if rc.def.safety == "safe" && ev.decision != Decision::Protected {
+            safe_total += *sz;
+        }
+        save.push((ps.clone(), *sz));
+
+        if as_json {
+            json_items.push(Val::obj(vec![
+                ("id", Val::Str(rc.def.id.into())),
+                ("category", Val::Str(rc.def.category.into())),
+                ("path", Val::Str(ps.clone())),
+                ("size", Val::UInt(*sz)),
+                ("size_human", Val::Str(human(*sz))),
+                ("age_days", age.map(Val::UInt).unwrap_or(Val::Null)),
+                ("safety", Val::Str(rc.def.safety.into())),
+                ("why", Val::Str(rc.def.why.into())),
+                ("clean_cmd", rc.def.clean_cmd.map(|c| Val::Str(c.into())).unwrap_or(Val::Null)),
+                ("decision", Val::Str(ev.decision.as_str().into())),
+                ("rule_id", ev.rule.map(|r| Val::Str(r.id.clone())).unwrap_or(Val::Null)),
+                ("suggested_rule_cmd", Val::Str(suggest_rule_cmd(&ps))),
+            ]));
+        } else {
+            let rule_tag = match ev.rule {
+                Some(r) => format!(" [rule:{}:{}]", r.action.as_str(), r.id),
+                None => String::new(),
+            };
+            println!("{:>7} {:<8} {:<10} {:<24} {}{}", human(*sz), rc.def.safety, rc.def.category, rc.def.id, ps, rule_tag);
+            if let Some(cmd) = rc.def.clean_cmd {
+                println!("        {}  (cmd: `{}`)", rc.def.why, cmd);
+            } else {
+                println!("        {}", rc.def.why);
+            }
+        }
     }
-    if a.hot { return hot(&a); }
+
+    if as_json {
+        println!("{}", Val::obj(vec![
+            ("elapsed_secs", Val::Num((elapsed * 1000.0).round() / 1000.0)),
+            ("total_bytes", Val::UInt(total)),
+            ("total_human", Val::Str(human(total))),
+            ("safe_reclaimable_bytes", Val::UInt(safe_total)),
+            ("safe_reclaimable_human", Val::Str(human(safe_total))),
+            ("checks", Val::Arr(json_items)),
+        ]).to_json_pretty());
+    } else if !measured.is_empty() {
+        println!("\nTotal across known bloat spots: {} ({} marked safe to clean).", human(total), human(safe_total));
+    }
+
+    if !no_save && !save.is_empty() {
+        let _ = history::save("(check)", history::now(), &save);
+    }
+}
+
+/// Re-measure learned hotspots + concrete rule targets.
+fn run_hot(top: usize, min: u64, no_save: bool, cross: bool, apparent: bool, as_json: bool) {
+    let all_rules = rules::load_global();
+    let spots = history::hotspots(top.max(20), min.max(256 << 20), &all_rules);
+    if spots.is_empty() {
+        if as_json {
+            println!("{}", Val::obj(vec![("hotspots", Val::Arr(vec![]))]).to_json_pretty());
+        } else {
+            println!("hog has nothing learned yet: run a normal scan first (e.g. `hog ~`).");
+        }
+        return;
+    }
+    // Also load any project-local .hogrules.json for the hotspot paths.
+    let spot_paths: Vec<PathBuf> = spots.iter().map(|s| PathBuf::from(&s.path)).collect();
+    let all_rules = rules::load_for_paths(&spot_paths);
+
+    let t = Instant::now();
+    let results: Vec<(usize, Option<u64>, Option<u64>)> = spots.par_iter().enumerate().map(|(i, s)| {
+        let p = Path::new(&s.path);
+        let sz = measure_path(p, cross, apparent);
+        let age = if sz.is_some() { history::age_days(&s.path) } else { None };
+        (i, sz, age)
+    }).collect();
+    let elapsed = t.elapsed().as_secs_f64();
+
+    let mut save = Vec::new();
+    let mut json_items = Vec::new();
+    if !as_json {
+        println!("\nLearned hotspots, re-measured in {:.2}s:", elapsed);
+        println!("{:>7} {:>8} {:>11} {:>5} {:>14}  {}", "now", "vs last", "trend/week", "age", "rule", "folder");
+    }
+    for (i, now_sz, age) in results {
+        let s = &spots[i];
+        let eval = now_sz.map(|n| rules::evaluate(&all_rules, &s.path, n, age));
+        let rule_label = match &eval {
+            Some(ev) => match ev.rule {
+                Some(r) => format!("{}:{}", r.action.as_str(), ev.decision.as_str()),
+                None => "unruled".into(),
+            },
+            None => "gone".into(),
+        };
+        if let Some(n) = now_sz {
+            save.push((s.path.clone(), n));
+            if !as_json {
+                let age_s = age.map(|d| format!("{d}d")).unwrap_or_else(|| "-".into());
+                let chronic = if s.clean_count > 0 { format!("  [cleaned {}x]", s.clean_count) } else { String::new() };
+                println!("{:>7} {:>8} {:>11} {:>5} {:>14}  {}{}",
+                    human(n), delta(n as i64 - s.last as i64),
+                    delta(s.rate() as i64), age_s, rule_label, s.path, chronic);
+            }
+        } else if !as_json {
+            println!("{:>7} {:>8} {:>11} {:>5} {:>14}  {}  (gone, last seen {})",
+                "-", "", "", "-", "gone", s.path, ago(s.last_ts));
+        }
+        if as_json {
+            json_items.push(Val::obj(vec![
+                ("path", Val::Str(s.path.clone())),
+                ("exists", Val::Bool(now_sz.is_some())),
+                ("size", now_sz.map(Val::UInt).unwrap_or(Val::Null)),
+                ("size_human", now_sz.map(|n| Val::Str(human(n))).unwrap_or(Val::Null)),
+                ("prev_size", Val::UInt(s.last)),
+                ("delta", now_sz.map(|n| Val::Int(n as i64 - s.last as i64)).unwrap_or(Val::Null)),
+                ("trend_per_week", Val::Int(s.rate() as i64)),
+                ("age_days", age.map(Val::UInt).unwrap_or(Val::Null)),
+                ("seen", Val::UInt(s.seen as u64)),
+                ("clean_count", Val::UInt(s.clean_count as u64)),
+                ("reclaimed_total", Val::UInt(s.reclaimed_total)),
+                ("decision", eval.as_ref().map(|e| Val::Str(e.decision.as_str().into())).unwrap_or(Val::Null)),
+                ("rule_id", eval.as_ref().and_then(|e| e.rule).map(|r| Val::Str(r.id.clone())).unwrap_or(Val::Null)),
+                ("rule_action", eval.as_ref().and_then(|e| e.rule).map(|r| Val::Str(r.action.as_str().into())).unwrap_or(Val::Null)),
+                ("rule_note", eval.as_ref().and_then(|e| e.rule).map(|r| Val::Str(r.note.clone())).unwrap_or(Val::Null)),
+            ]));
+        }
+    }
+    if as_json {
+        println!("{}", Val::obj(vec![
+            ("elapsed_secs", Val::Num((elapsed * 1000.0).round() / 1000.0)),
+            ("hotspots", Val::Arr(json_items)),
+        ]).to_json_pretty());
+    }
+    if !no_save && !apparent { let _ = history::save("(hot)", history::now(), &save); }
+}
+
+/// Candidate folder for `hog plan` / `hog clean`.
+struct Candidate {
+    path: String,
+    size: u64,
+    age_days: Option<u64>,
+    kind: Option<String>,
+    clean_count: usize,
+}
+
+fn collect_candidates(paths: &[PathBuf], hot: bool, min: u64, top: usize, cross: bool) -> (Vec<Candidate>, Vec<Rule>) {
+    if hot || paths.is_empty() && !Path::new(".").exists() {
+        let base_rules = rules::load_global();
+        let spots = history::hotspots(top.max(25), min, &base_rules);
+        let spot_paths: Vec<PathBuf> = spots.iter().map(|s| PathBuf::from(&s.path)).collect();
+        let all_rules = rules::load_for_paths(&spot_paths);
+        let cands: Vec<Candidate> = spots.par_iter().filter_map(|s| {
+            let sz = measure_path(Path::new(&s.path), cross, false)?;
+            if sz < min && s.seen > 0 { return None; }
+            let age = history::age_days(&s.path);
+            Some(Candidate {
+                path: s.path.clone(),
+                size: sz,
+                age_days: age,
+                kind: None,
+                clean_count: s.clean_count,
+            })
+        }).collect();
+        return (cands, all_rules);
+    }
+
+    let scan_paths = if paths.is_empty() { vec![PathBuf::from(".")] } else { paths.to_vec() };
+    let all_rules = rules::load_for_paths(&scan_paths);
+    let clean_stats = history::load_clean_stats();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut cands = Vec::new();
+
+    for root in &scan_paths {
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        let Some((fd, dev)) = open_root(&root) else { continue; };
+        let ctx = new_ctx(dev, cross, false, 0, 2, min, true);
+        let seg = PathSeg { parent: None, name: root.as_os_str().as_bytes() };
+        let (size, count, children) = walk(fd, &seg, 0, false, None, &ctx);
+        let tree = Node { name: root.display().to_string(), size, count, children };
+
+        // 1. Add all detected build/cache/dependency kind folders >= min
+        for (k, sz, p) in ctx.kinds.into_inner().unwrap() {
+            if sz < min { continue; }
+            let ps = p.display().to_string();
+            if seen.insert(ps.clone()) {
+                let cc = clean_stats.get(&ps).map(|x| x.count).unwrap_or(0);
+                cands.push(Candidate {
+                    age_days: history::age_days(&ps),
+                    path: ps,
+                    size: sz,
+                    kind: Some(k.to_string()),
+                    clean_count: cc,
+                });
+            }
+        }
+        // 2. Also add any large direct/top-level folders that match an explicit rule
+        let mut flat = Vec::new();
+        flatten(&tree, &root.display().to_string(), &mut flat);
+        for (ps, sz) in flat {
+            if sz < min || ps == root.display().to_string() { continue; }
+            if rules::match_best(&all_rules, &ps).is_some() && seen.insert(ps.clone()) {
+                let cc = clean_stats.get(&ps).map(|x| x.count).unwrap_or(0);
+                cands.push(Candidate {
+                    age_days: history::age_days(&ps),
+                    path: ps,
+                    size: sz,
+                    kind: None,
+                    clean_count: cc,
+                });
+            }
+        }
+    }
+    cands.sort_by(|a, b| b.size.cmp(&a.size));
+    (cands, all_rules)
+}
+
+fn candidate_to_json(c: &Candidate, ev: &rules::EvalResult<'_>) -> Val {
+    Val::obj(vec![
+        ("path", Val::Str(c.path.clone())),
+        ("size", Val::UInt(c.size)),
+        ("size_human", Val::Str(human(c.size))),
+        ("age_days", c.age_days.map(Val::UInt).unwrap_or(Val::Null)),
+        ("kind", c.kind.as_ref().map(|k| Val::Str(k.clone())).unwrap_or(Val::Null)),
+        ("clean_count", Val::UInt(c.clean_count as u64)),
+        ("decision", Val::Str(ev.decision.as_str().into())),
+        ("reason", Val::Str(ev.reason.clone())),
+        ("rule_id", ev.rule.map(|r| Val::Str(r.id.clone())).unwrap_or(Val::Null)),
+        ("action", ev.rule.map(|r| Val::Str(r.action.as_str().into())).unwrap_or(Val::Null)),
+        ("cmd", ev.rule.and_then(|r| r.cmd.clone()).map(Val::Str).unwrap_or(Val::Null)),
+        ("suggested_rule_cmd", if ev.decision == Decision::NeedsDecision {
+            Val::Str(suggest_rule_cmd(&c.path))
+        } else { Val::Null }),
+    ])
+}
+
+fn run_plan(paths: &[PathBuf], hot: bool, min: u64, top: usize, cross: bool, as_json: bool) {
+    let (cands, all_rules) = collect_candidates(paths, hot, min, top, cross);
+    let mut ready = Vec::new();
+    let mut ask = Vec::new();
+    let mut below = Vec::new();
+    let mut protected = Vec::new();
+
+    for c in &cands {
+        let ev = rules::evaluate(&all_rules, &c.path, c.size, c.age_days);
+        match ev.decision {
+            Decision::ReadyToClean => ready.push((c, ev)),
+            Decision::NeedsDecision => ask.push((c, ev)),
+            Decision::BelowThreshold => below.push((c, ev)),
+            Decision::Protected => protected.push((c, ev)),
+            Decision::Ignored => {}
+        }
+    }
+
+    let reclaimable: u64 = ready.iter().map(|(c, _)| c.size).sum();
+    if as_json {
+        println!("{}", Val::obj(vec![
+            ("reclaimable_bytes", Val::UInt(reclaimable)),
+            ("reclaimable_human", Val::Str(human(reclaimable))),
+            ("ready_to_clean", Val::Arr(ready.iter().map(|(c, e)| candidate_to_json(c, e)).collect())),
+            ("needs_decision", Val::Arr(ask.iter().map(|(c, e)| candidate_to_json(c, e)).collect())),
+            ("below_threshold", Val::Arr(below.iter().map(|(c, e)| candidate_to_json(c, e)).collect())),
+            ("protected", Val::Arr(protected.iter().map(|(c, e)| candidate_to_json(c, e)).collect())),
+        ]).to_json_pretty());
+        return;
+    }
+
+    println!("\nReady to clean ({} reclaimable across {} items):", human(reclaimable), ready.len());
+    for (c, ev) in &ready {
+        let r = ev.rule.unwrap();
+        let how = match r.action {
+            Action::Run => format!("run `{}`", r.cmd.as_deref().unwrap_or("")),
+            _ => "delete".into(),
+        };
+        println!("{:>7}  [{:<18}]  {}  ({})", human(c.size), r.id, c.path, how);
+    }
+    if !ask.is_empty() {
+        println!("\nNeeds user decision ({} items — ask the user, then run `hog rule set ...`):", ask.len());
+        for (c, ev) in ask.iter().take(top) {
+            let age_s = c.age_days.map(|d| format!("{d}d")).unwrap_or_else(|| "-".into());
+            println!("{:>7}  {:>4}  {}  ({})", human(c.size), age_s, c.path, ev.reason);
+        }
+    }
+    if !below.is_empty() {
+        println!("\nBelow rule threshold ({} items):", below.len());
+        for (c, ev) in &below {
+            println!("{:>7}  {}  ({})", human(c.size), c.path, ev.reason);
+        }
+    }
+    if !protected.is_empty() {
+        println!("\nProtected by `keep` rules ({} items):", protected.len());
+        for (c, ev) in &protected {
+            println!("{:>7}  {}  ({})", human(c.size), c.path, ev.reason);
+        }
+    }
+}
+
+fn run_clean(paths: &[PathBuf], hot: bool, apply: bool, only_id: Option<&str>, min: u64, top: usize, cross: bool, as_json: bool) {
+    let (cands, all_rules) = collect_candidates(paths, hot, min, top, cross);
+    let mut actions = Vec::new();
+    let mut total_reclaimed = 0u64;
+
+    for c in &cands {
+        let ev = rules::evaluate(&all_rules, &c.path, c.size, c.age_days);
+        if ev.decision != Decision::ReadyToClean { continue; }
+        let Some(rule) = ev.rule else { continue; };
+        if let Some(id) = only_id {
+            if rule.id != id { continue; }
+        }
+        let mut status = if apply { "ok".to_string() } else { "dry_run".to_string() };
+        let mut reclaimed = c.size;
+        if apply {
+            match rule.action {
+                Action::Clean => {
+                    let p = Path::new(&c.path);
+                    let res = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+                    match res {
+                        Ok(()) => {
+                            let _ = history::record_clean(&c.path, c.size, &rule.id);
+                            total_reclaimed += c.size;
+                        }
+                        Err(e) => { status = format!("error: {e}"); reclaimed = 0; }
+                    }
+                }
+                Action::Run => {
+                    let cmd = rule.cmd.as_deref().unwrap_or("");
+                    if cmd.is_empty() {
+                        status = "error: rule has action=run but no --cmd".into();
+                        reclaimed = 0;
+                    } else {
+                        let out = Command::new("sh").arg("-c").arg(cmd).current_dir(&c.path).output();
+                        match out {
+                            Ok(o) if o.status.success() => {
+                                let after = measure_path(Path::new(&c.path), cross, false).unwrap_or(0);
+                                reclaimed = c.size.saturating_sub(after);
+                                let _ = history::record_clean(&c.path, reclaimed, &rule.id);
+                                total_reclaimed += reclaimed;
+                            }
+                            Ok(o) => {
+                                status = format!("error: exit {} ({})", o.status, String::from_utf8_lossy(&o.stderr).trim());
+                                reclaimed = 0;
+                            }
+                            Err(e) => { status = format!("error: {e}"); reclaimed = 0; }
+                        }
+                    }
+                }
+                _ => continue,
+            }
+        } else {
+            total_reclaimed += c.size;
+        }
+        actions.push(Val::obj(vec![
+            ("path", Val::Str(c.path.clone())),
+            ("rule_id", Val::Str(rule.id.clone())),
+            ("action", Val::Str(rule.action.as_str().into())),
+            ("cmd", rule.cmd.clone().map(Val::Str).unwrap_or(Val::Null)),
+            ("bytes", Val::UInt(reclaimed)),
+            ("bytes_human", Val::Str(human(reclaimed))),
+            ("status", Val::Str(status.clone())),
+        ]));
+        if !as_json {
+            let tag = if apply { &status } else { "dry-run" };
+            println!("{:>7}  [{:<8}]  {}  (rule: {})", human(reclaimed), tag, c.path, rule.id);
+        }
+    }
+
+    if as_json {
+        println!("{}", Val::obj(vec![
+            ("applied", Val::Bool(apply)),
+            ("reclaimed_bytes", Val::UInt(total_reclaimed)),
+            ("reclaimed_human", Val::Str(human(total_reclaimed))),
+            ("items", Val::Arr(actions)),
+        ]).to_json_pretty());
+    } else if actions.is_empty() {
+        println!("Nothing ready to clean (run `hog plan` to see unruled or protected folders).");
+    } else if apply {
+        println!("\nReclaimed {} across {} items.", human(total_reclaimed), actions.len());
+    } else {
+        println!("\nDry-run: would reclaim {} across {} items. Re-run with `--apply` to execute.",
+            human(total_reclaimed), actions.len());
+    }
+}
+
+fn run_rule(cmd: RuleCmd, as_json: bool) {
+    match cmd {
+        RuleCmd::List { scope } => {
+            let list = match scope {
+                Some(p) => rules::load_for_paths(&[p]),
+                None => rules::load_global(),
+            };
+            if as_json {
+                println!("{}", Val::obj(vec![
+                    ("rules_file", Val::Str(rules::global_rules_path().display().to_string())),
+                    ("rules", Val::Arr(list.iter().map(|r| r.to_val()).collect())),
+                ]).to_json_pretty());
+            } else if list.is_empty() {
+                println!("No rules configured yet ({}).", rules::global_rules_path().display());
+            } else {
+                println!("{:<24} {:<7} {:<10} {:<10} {:<24} {}", "id", "action", "max_size", "max_age", "pattern", "scope");
+                for r in &list {
+                    let ms = r.max_size.map(human).unwrap_or_else(|| "-".into());
+                    let ma = r.max_age_days.map(|d| format!("{d}d")).unwrap_or_else(|| "-".into());
+                    println!("{:<24} {:<7} {:<10} {:<10} {:<24} {}", r.id, r.action.as_str(), ms, ma, r.pattern, r.scope);
+                    if !r.note.is_empty() { println!("    note: {}", r.note); }
+                    if let Some(c) = &r.cmd { println!("    cmd:  {c}"); }
+                }
+            }
+        }
+        RuleCmd::Set { scope, pattern, action, cmd, max_size, max_age, note, id, source, project } => {
+            if action == Action::Run && cmd.as_deref().unwrap_or("").is_empty() {
+                eprintln!("hog: --action run requires --cmd <command>");
+                std::process::exit(2);
+            }
+            let norm_scope = rules::normalize_scope(&scope);
+            let rule_id = id.unwrap_or_else(|| rules::generate_id(&norm_scope, &pattern));
+            let target_file = if project {
+                if norm_scope == "*" {
+                    eprintln!("hog: --project requires a folder path in --scope");
+                    std::process::exit(2);
+                }
+                PathBuf::from(&norm_scope).join(rules::PROJECT_RULES_FILE)
+            } else {
+                rules::global_rules_path()
+            };
+            let rule = Rule {
+                id: rule_id,
+                scope: if project { ".".into() } else { norm_scope },
+                pattern,
+                action,
+                cmd,
+                max_size,
+                max_age_days: max_age,
+                note,
+                source,
+                updated_at: history::now(),
+            };
+            match rules::upsert(&target_file, rule) {
+                Ok(saved) => {
+                    if as_json {
+                        println!("{}", Val::obj(vec![
+                            ("saved_to", Val::Str(target_file.display().to_string())),
+                            ("rule", saved.to_val()),
+                        ]).to_json_pretty());
+                    } else {
+                        println!("Saved rule '{}' ({}) -> {}", saved.id, saved.action.as_str(), target_file.display());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("hog: failed to save rule: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        RuleCmd::Rm { id, project } => {
+            let target_file = match project {
+                Some(dir) => dir.join(rules::PROJECT_RULES_FILE),
+                None => rules::global_rules_path(),
+            };
+            match rules::remove(&target_file, &id) {
+                Ok(removed) => {
+                    if as_json {
+                        println!("{}", Val::obj(vec![
+                            ("id", Val::Str(id)),
+                            ("removed", Val::Bool(removed)),
+                        ]).to_json_pretty());
+                    } else if removed {
+                        println!("Removed rule '{id}'.");
+                    } else {
+                        println!("No rule found with id '{id}'.");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("hog: failed to update rules: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        RuleCmd::Match { path, size, age } => {
+            let canon = std::fs::canonicalize(&path).unwrap_or(path);
+            let abs = canon.display().to_string();
+            let list = rules::load_for_paths(&[canon.clone()]);
+            let sz = size.unwrap_or_else(|| measure_path(&canon, false, false).unwrap_or(0));
+            let age_d = age.or_else(|| history::age_days(&abs));
+            let ev = rules::evaluate(&list, &abs, sz, age_d);
+            if as_json {
+                println!("{}", Val::obj(vec![
+                    ("path", Val::Str(abs)),
+                    ("size", Val::UInt(sz)),
+                    ("age_days", age_d.map(Val::UInt).unwrap_or(Val::Null)),
+                    ("decision", Val::Str(ev.decision.as_str().into())),
+                    ("reason", Val::Str(ev.reason)),
+                    ("rule", ev.rule.map(|r| r.to_val()).unwrap_or(Val::Null)),
+                ]).to_json_pretty());
+            } else {
+                println!("path:     {abs}");
+                println!("decision: {} ({})", ev.decision.as_str(), ev.reason);
+                if let Some(r) = ev.rule {
+                    println!("rule:     {} [{} {} -> {}]", r.id, r.scope, r.pattern, r.action.as_str());
+                }
+            }
+        }
+    }
+}
+
+fn run_scan(a: &ScanArgs, as_json: bool) {
+    if a.hot {
+        return run_hot(a.top.max(20), a.min.max(256 << 20), a.no_save, a.cross_mounts, a.apparent, as_json);
+    }
     let paths = if a.paths.is_empty() { vec![PathBuf::from(".")] } else { a.paths.clone() };
+    let all_rules = rules::load_for_paths(&paths);
+    let mut json_roots = Vec::new();
+
     for root in &paths {
         let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
         let key = root.display().to_string();
@@ -292,26 +1080,22 @@ fn main() {
             eprintln!("hog: {}: {}", root.display(), std::io::Error::last_os_error());
             continue;
         };
-        let ctx = new_ctx(&a, dev, true);
-        let tree = walk(fd, root.clone(), key.clone(), false, &ctx);
+        let min_file = if a.files > 0 { a.min } else { 0 };
+        let ctx = new_ctx(dev, a.cross_mounts, a.apparent, min_file, a.depth, history::RECORD_MIN, a.kinds);
+        let root_seg = PathSeg { parent: None, name: root.as_os_str().as_bytes() };
+        let (size, count, children) = walk(fd, &root_seg, 0, false, None, &ctx);
+        let tree = Node { name: key.clone(), size, count, children };
         let secs = t.elapsed().as_secs_f64();
         let prev = history::latest(&key);
         let prev = prev.as_ref();
-        println!("\n{}  {}  ({} files, {:.2}s{}){}", human(tree.size), key, tree.count, secs,
-            match ctx.errors.load(Ordering::Relaxed) { 0 => String::new(), e => format!(", {e} unreadable") },
-            match prev {
-                Some(p) => format!("  {} since last scan {}", { let d = change(Some(p), &key, tree.size); if d.is_empty() { "±0".into() } else { d } }, ago(p.ts)),
-                None => "  (first scan here: changes show from next time)".into(),
-            });
-        print_tree(&tree, &key, &a, prev, "", 0);
 
         let mut flat = Vec::new();
         flatten(&tree, &key, &mut flat);
 
-        // Where the change since last time actually happened: deepest folders
-        // whose growth is not mostly explained by one of their subfolders.
+        // Compute changed folders since last scan
+        let mut moved: Vec<(String, i64)> = Vec::new();
         if let Some(p) = prev {
-            let mut moved: Vec<(String, i64)> = flat.iter()
+            moved = flat.iter()
                 .map(|(path, s)| (path.clone(), *s as i64 - *p.sizes.get(path).unwrap_or(&0) as i64))
                 .chain(p.sizes.iter().filter(|(path, _)| path.starts_with(&key)
                     && !flat.iter().any(|(f, _)| f == *path)).map(|(path, s)| (path.clone(), -(*s as i64))))
@@ -324,44 +1108,149 @@ fn main() {
                     && e.unsigned_abs() as f64 >= 0.7 * d.unsigned_abs() as f64)
             });
             moved.sort_by_key(|(_, d)| std::cmp::Reverse(d.unsigned_abs()));
-            if !moved.is_empty() {
-                println!("\nChanged since last scan ({}):", ago(p.ts));
-                for (path, d) in moved.iter().take(a.top) {
-                    println!("{:>8}  {}", delta(*d), path);
-                }
-            }
         }
+
         let mut kinds = std::mem::take(&mut *ctx.kinds.lock().unwrap());
-        if a.kinds && !kinds.is_empty() {
-            kinds.sort_unstable_by(|x, y| y.1.cmp(&x.1));
-            let mut tot: Vec<(&str, u64, usize)> = Vec::new();
-            for (k, s, _) in &kinds {
-                match tot.iter_mut().find(|t| t.0 == *k) {
-                    Some(t) => { t.1 += s; t.2 += 1; }
-                    None => tot.push((k, *s, 1)),
-                }
-            }
-            tot.sort_unstable_by(|x, y| y.1.cmp(&x.1));
-            println!("\nBuild / dependency / cache folders (outermost only; check before deleting):");
-            for (k, s, n) in tot.iter().filter(|t| t.1 >= a.min) {
-                println!("{:>7}  {:<14} in {} places", human(*s), k, n);
-                for (_, s2, p) in kinds.iter().filter(|x| x.0 == *k && x.1 >= a.min).take(3) {
-                    println!("{:>16}  {}", human(*s2), p.display());
-                }
-            }
-        }
+        kinds.sort_unstable_by(|x, y| y.1.cmp(&x.1));
         let mut files = ctx.big_files.into_inner().unwrap();
-        if a.files > 0 && !files.is_empty() {
-            files.sort_unstable_by(|x, y| y.0.cmp(&x.0));
-            println!("\nLargest files:");
-            for (s, p) in files.iter().take(a.files) {
-                println!("{:>7}  {}", human(*s), p.display());
+        files.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+        let errors = ctx.errors.load(Ordering::Relaxed);
+
+        if as_json {
+            let top_children: Vec<Val> = tree.children.iter().filter(|c| c.size >= a.min).take(a.top).map(|c| {
+                let cp = join(&key, &c.name);
+                Val::obj(vec![
+                    ("name", Val::Str(c.name.clone())),
+                    ("path", Val::Str(cp.clone())),
+                    ("size", Val::UInt(c.size)),
+                    ("size_human", Val::Str(human(c.size))),
+                    ("files", Val::UInt(c.count)),
+                    ("delta", prev.map(|p| Val::Int(c.size as i64 - *p.sizes.get(&cp).unwrap_or(&0) as i64)).unwrap_or(Val::Null)),
+                ])
+            }).collect();
+            let kinds_json: Vec<Val> = kinds.iter().filter(|x| x.1 >= a.min).take(a.top * 2).map(|(k, s, p)| {
+                let ps = p.display().to_string();
+                let age = history::age_days(&ps);
+                let ev = rules::evaluate(&all_rules, &ps, *s, age);
+                Val::obj(vec![
+                    ("kind", Val::Str((*k).into())),
+                    ("path", Val::Str(ps)),
+                    ("size", Val::UInt(*s)),
+                    ("size_human", Val::Str(human(*s))),
+                    ("age_days", age.map(Val::UInt).unwrap_or(Val::Null)),
+                    ("decision", Val::Str(ev.decision.as_str().into())),
+                    ("rule_id", ev.rule.map(|r| Val::Str(r.id.clone())).unwrap_or(Val::Null)),
+                ])
+            }).collect();
+            let files_json: Vec<Val> = files.iter().take(a.files).map(|(s, p)| {
+                Val::obj(vec![
+                    ("path", Val::Str(p.display().to_string())),
+                    ("size", Val::UInt(*s)),
+                    ("size_human", Val::Str(human(*s))),
+                ])
+            }).collect();
+            let changed_json: Vec<Val> = moved.iter().take(a.top).map(|(p, d)| {
+                Val::obj(vec![("path", Val::Str(p.clone())), ("delta", Val::Int(*d))])
+            }).collect();
+            json_roots.push(Val::obj(vec![
+                ("root", Val::Str(key.clone())),
+                ("size", Val::UInt(tree.size)),
+                ("size_human", Val::Str(human(tree.size))),
+                ("files", Val::UInt(tree.count)),
+                ("elapsed_secs", Val::Num((secs * 1000.0).round() / 1000.0)),
+                ("unreadable", Val::UInt(errors)),
+                ("children", Val::Arr(top_children)),
+                ("changed", Val::Arr(changed_json)),
+                ("kinds", Val::Arr(kinds_json)),
+                ("largest_files", Val::Arr(files_json)),
+            ]));
+        } else {
+            println!("\n{}  {}  ({} files, {:.2}s{}){}", human(tree.size), key, tree.count, secs,
+                match errors { 0 => String::new(), e => format!(", {e} unreadable") },
+                match prev {
+                    Some(p) => format!("  {} since last scan {}", { let d = change(Some(p), &key, tree.size); if d.is_empty() { "±0".into() } else { d } }, ago(p.ts)),
+                    None => "  (first scan here: changes show from next time)".into(),
+                });
+            print_tree(&tree, &key, a, prev, "", 0);
+
+            if let Some(p) = prev {
+                if !moved.is_empty() {
+                    println!("\nChanged since last scan ({}):", ago(p.ts));
+                    for (path, d) in moved.iter().take(a.top) {
+                        println!("{:>8}  {}", delta(*d), path);
+                    }
+                }
+            }
+            if a.kinds && !kinds.is_empty() {
+                let mut tot: Vec<(&str, u64, usize)> = Vec::new();
+                for (k, s, _) in &kinds {
+                    match tot.iter_mut().find(|t| t.0 == *k) {
+                        Some(t) => { t.1 += s; t.2 += 1; }
+                        None => tot.push((k, *s, 1)),
+                    }
+                }
+                tot.sort_unstable_by(|x, y| y.1.cmp(&x.1));
+                println!("\nBuild / dependency / cache folders (outermost only; run `hog plan` to evaluate rules):");
+                for (k, s, n) in tot.iter().filter(|t| t.1 >= a.min) {
+                    println!("{:>7}  {:<14} in {} places", human(*s), k, n);
+                    for (_, s2, p) in kinds.iter().filter(|x| x.0 == *k && x.1 >= a.min).take(3) {
+                        let ps = p.display().to_string();
+                        let tag = match rules::match_best(&all_rules, &ps) {
+                            Some(r) => format!("  [{}:{}]", r.action.as_str(), r.id),
+                            None => String::new(),
+                        };
+                        println!("{:>16}  {}{}", human(*s2), ps, tag);
+                    }
+                }
+            }
+            if a.files > 0 && !files.is_empty() {
+                println!("\nLargest files:");
+                for (s, p) in files.iter().take(a.files) {
+                    println!("{:>7}  {}", human(*s), p.display());
+                }
             }
         }
+
         if !a.no_save && !a.apparent {
             if let Err(e) = history::save(&key, history::now(), &flat) {
                 eprintln!("hog: could not save snapshot: {e}");
             }
         }
+    }
+    if as_json {
+        println!("{}", Val::obj(vec![("scans", Val::Arr(json_roots))]).to_json_pretty());
+    }
+}
+
+fn main() {
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); }
+    let cli = Cli::parse();
+    unsafe {
+        let mut r: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
+            r.rlim_cur = r.rlim_max.min(1 << 20);
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &r) != 0 { r.rlim_cur = 10240; libc::setrlimit(libc::RLIMIT_NOFILE, &r); }
+        }
+    }
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+        let _ = rayon::ThreadPoolBuilder::new().num_threads((n * 2).clamp(12, 22)).build_global();
+    }
+
+    match cli.cmd {
+        Some(Cmd::Hot { top, min, no_save, cross_mounts, apparent }) => {
+            run_hot(top, min, no_save, cross_mounts, apparent, cli.json);
+        }
+        Some(Cmd::Check { min, category, no_save }) => {
+            run_check(min, category.as_deref(), no_save, cli.json);
+        }
+        Some(Cmd::Rule { action }) => run_rule(action, cli.json),
+        Some(Cmd::Plan { paths, hot, min, top, cross_mounts }) => {
+            run_plan(&paths, hot, min, top, cross_mounts, cli.json);
+        }
+        Some(Cmd::Clean { paths, hot, apply, id, min, top, cross_mounts }) => {
+            run_clean(&paths, hot, apply, id.as_deref(), min, top, cross_mounts, cli.json);
+        }
+        None => run_scan(&cli.scan, cli.json),
     }
 }
