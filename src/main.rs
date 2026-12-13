@@ -7,7 +7,7 @@
 
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -76,10 +76,19 @@ struct ScanArgs {
     /// Use apparent size (file length) instead of space allocated on disk
     #[arg(short, long)]
     apparent: bool,
+    /// Reuse cached sizes from the last snapshot for unchanged dependency/object folders (node_modules, .venv, Pods, .git/objects)
+    #[arg(long)]
+    fast: bool,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Quick disk space, bloat, and rules overview (ideal first call for agents)
+    Status {
+        /// Minimum size for built-in bloat checks (e.g. 50M, 100M)
+        #[arg(short, long, default_value = "100M", value_parser = parse_size)]
+        min: u64,
+    },
     /// Re-measure learned hotspots and rule targets
     Hot {
         /// Most hotspots to show
@@ -148,6 +157,9 @@ enum Cmd {
         /// Actually delete / run commands (default is dry-run)
         #[arg(long)]
         apply: bool,
+        /// Move deleted items to ~/.Trash instead of permanently removing them
+        #[arg(long)]
+        trash: bool,
         /// Only apply a specific rule ID
         #[arg(long)]
         id: Option<String>,
@@ -212,6 +224,12 @@ enum RuleCmd {
         #[arg(long)]
         project: Option<PathBuf>,
     },
+    /// Seed starter rules for common safe caches (never overwrites existing rules)
+    Init {
+        /// Preset name (available: dev-mac)
+        #[arg(long, default_value = "dev-mac")]
+        preset: String,
+    },
     /// Test which rule matches a path and what decision it produces
     Match {
         /// Path to test
@@ -241,6 +259,17 @@ const KINDS: &[&str] = &[
 
 const LINK_SHARDS: usize = 64;
 
+/// Immutable-ish dependency/object folders eligible for `--fast` cached reuse
+/// when their directory mtime hasn't changed since the previous snapshot.
+const FAST_CACHE_DIRS: &[&str] = &[
+    "node_modules", ".venv", "venv", "Pods", "objects", ".gradle",
+];
+
+struct FastCache {
+    ts: u64,
+    sizes: HashMap<String, u64>,
+}
+
 struct Ctx {
     dev: u64,
     cross: bool,
@@ -249,9 +278,11 @@ struct Ctx {
     keep_depth: usize,
     keep_min: u64,
     track_kinds: bool,
+    fast_cache: Option<FastCache>,
+    cache_hits: AtomicU64,
     seen_links: [Mutex<HashSet<(u64, u64)>>; LINK_SHARDS],
     big_files: Mutex<Vec<(u64, PathBuf)>>,
-    kinds: Mutex<Vec<(&'static str, u64, PathBuf)>>,
+    kinds: Mutex<Vec<(&'static str, u64, u64, PathBuf)>>, // (kind, size, max_mtime, path)
     errors: AtomicU64,
 }
 
@@ -282,6 +313,7 @@ impl<'a> PathSeg<'a> {
 }
 
 /// Scans the directory open at `fd` (which this function closes).
+/// Returns `(size, file_count, max_mtime_secs, kept_children)`.
 fn walk(
     fd: RawFd,
     seg: &PathSeg<'_>,
@@ -289,13 +321,16 @@ fn walk(
     in_kind: bool,
     expected: Option<u32>,
     ctx: &Ctx,
-) -> (u64, u64, Vec<Node>) {
+) -> (u64, u64, u64, Vec<Node>) {
     let mut size = 0u64;
     let mut count = 0u64;
+    let mut max_mtime = 0u64;
     let mut dir_buf: Vec<u8> = Vec::new();
-    let mut subdirs: Vec<(usize, usize, Option<u32>)> = Vec::new();
+    // (start, end, expected_entries, dir_mtime)
+    let mut subdirs: Vec<(usize, usize, Option<u32>, u64)> = Vec::new();
     let ok = scan::list(fd, ctx.apparent, expected, |e| {
         let s = e.size;
+        if e.mtime > max_mtime { max_mtime = e.mtime; }
         match e.kind {
             Kind::Dir => {
                 size += s;
@@ -303,7 +338,7 @@ fn walk(
                     let bytes = e.name.to_bytes_with_nul();
                     let start = dir_buf.len();
                     dir_buf.extend_from_slice(bytes);
-                    subdirs.push((start, dir_buf.len(), e.dir_entries));
+                    subdirs.push((start, dir_buf.len(), e.dir_entries, e.mtime));
                 }
             }
             _ => {
@@ -324,51 +359,73 @@ fn walk(
     });
     if !ok { ctx.errors.fetch_add(1, Ordering::Relaxed); }
 
+    let try_fast_hit = |name_bytes: &[u8], dir_mtime: u64, child_seg: &PathSeg<'_>| -> Option<u64> {
+        let fc = ctx.fast_cache.as_ref()?;
+        if dir_mtime == 0 || dir_mtime > fc.ts { return None; }
+        let name_str = std::str::from_utf8(name_bytes).ok()?;
+        if !FAST_CACHE_DIRS.contains(&name_str) { return None; }
+        let p = child_seg.to_path_buf(None).display().to_string();
+        let cached = *fc.sizes.get(&p)?;
+        ctx.cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some(cached)
+    };
+
     let mut children: Vec<Node> = Vec::new();
     if subdirs.is_empty() {
         unsafe { libc::close(fd) };
     } else if subdirs.len() == 1 {
-        let (start, end, exp) = subdirs[0];
-        let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&dir_buf[start..end]) };
-        let cfd = scan::open_dir(fd, cstr);
-        unsafe { libc::close(fd) };
-        if let Some(cfd) = cfd {
-            let name_bytes = &dir_buf[start..end - 1];
-            let kind = if !ctx.track_kinds || in_kind {
-                None
-            } else {
-                std::str::from_utf8(name_bytes)
-                    .ok()
-                    .and_then(|n| KINDS.iter().find(|k| **k == n).copied())
-            };
-            let child_seg = PathSeg { parent: Some(seg), name: name_bytes };
-            let (cs, cc, cch) = walk(cfd, &child_seg, level + 1, in_kind || kind.is_some(), exp, ctx);
+        let (start, end, exp, dir_mtime) = subdirs[0];
+        let name_bytes = &dir_buf[start..end - 1];
+        let child_seg = PathSeg { parent: Some(seg), name: name_bytes };
+        let kind = if !ctx.track_kinds || in_kind {
+            None
+        } else {
+            std::str::from_utf8(name_bytes)
+                .ok()
+                .and_then(|n| KINDS.iter().find(|k| **k == n).copied())
+        };
+        if let Some(cs) = try_fast_hit(name_bytes, dir_mtime, &child_seg) {
+            unsafe { libc::close(fd) };
             if let Some(k) = kind {
-                ctx.kinds.lock().unwrap().push((k, cs, child_seg.to_path_buf(None)));
+                ctx.kinds.lock().unwrap().push((k, cs, dir_mtime, child_seg.to_path_buf(None)));
             }
             size += cs;
-            count += cc;
+            if dir_mtime > max_mtime { max_mtime = dir_mtime; }
             if level < ctx.keep_depth || cs >= ctx.keep_min {
                 children.push(Node {
                     name: String::from_utf8_lossy(name_bytes).into_owned(),
-                    size: cs,
-                    count: cc,
-                    children: cch,
+                    size: cs, count: 0, children: Vec::new(),
                 });
             }
         } else {
-            ctx.errors.fetch_add(1, Ordering::Relaxed);
+            let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&dir_buf[start..end]) };
+            let cfd = scan::open_dir(fd, cstr);
+            unsafe { libc::close(fd) };
+            if let Some(cfd) = cfd {
+                let (cs, cc, cm, cch) = walk(cfd, &child_seg, level + 1, in_kind || kind.is_some(), exp, ctx);
+                let eff_m = cm.max(dir_mtime);
+                if let Some(k) = kind {
+                    ctx.kinds.lock().unwrap().push((k, cs, eff_m, child_seg.to_path_buf(None)));
+                }
+                size += cs;
+                count += cc;
+                if eff_m > max_mtime { max_mtime = eff_m; }
+                if level < ctx.keep_depth || cs >= ctx.keep_min {
+                    children.push(Node {
+                        name: String::from_utf8_lossy(name_bytes).into_owned(),
+                        size: cs, count: cc, children: cch,
+                    });
+                }
+            } else {
+                ctx.errors.fetch_add(1, Ordering::Relaxed);
+            }
         }
     } else {
-        let results: Vec<(u64, u64, Option<Node>)> = subdirs
+        let results: Vec<(u64, u64, u64, Option<Node>)> = subdirs
             .par_iter()
-            .filter_map(|&(start, end, exp)| {
-                let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&dir_buf[start..end]) };
-                let cfd = match scan::open_dir(fd, cstr) {
-                    Some(cfd) => cfd,
-                    None => { ctx.errors.fetch_add(1, Ordering::Relaxed); return None; }
-                };
+            .filter_map(|&(start, end, exp, dir_mtime)| {
                 let name_bytes = &dir_buf[start..end - 1];
+                let child_seg = PathSeg { parent: Some(seg), name: name_bytes };
                 let kind = if !ctx.track_kinds || in_kind {
                     None
                 } else {
@@ -376,28 +433,44 @@ fn walk(
                         .ok()
                         .and_then(|n| KINDS.iter().find(|k| **k == n).copied())
                 };
-                let child_seg = PathSeg { parent: Some(seg), name: name_bytes };
-                let (cs, cc, cch) = walk(cfd, &child_seg, level + 1, in_kind || kind.is_some(), exp, ctx);
+                if let Some(cs) = try_fast_hit(name_bytes, dir_mtime, &child_seg) {
+                    if let Some(k) = kind {
+                        ctx.kinds.lock().unwrap().push((k, cs, dir_mtime, child_seg.to_path_buf(None)));
+                    }
+                    let node = if level < ctx.keep_depth || cs >= ctx.keep_min {
+                        Some(Node {
+                            name: String::from_utf8_lossy(name_bytes).into_owned(),
+                            size: cs, count: 0, children: Vec::new(),
+                        })
+                    } else { None };
+                    return Some((cs, 0, dir_mtime, node));
+                }
+                let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&dir_buf[start..end]) };
+                let cfd = match scan::open_dir(fd, cstr) {
+                    Some(cfd) => cfd,
+                    None => { ctx.errors.fetch_add(1, Ordering::Relaxed); return None; }
+                };
+                let (cs, cc, cm, cch) = walk(cfd, &child_seg, level + 1, in_kind || kind.is_some(), exp, ctx);
+                let eff_m = cm.max(dir_mtime);
                 if let Some(k) = kind {
-                    ctx.kinds.lock().unwrap().push((k, cs, child_seg.to_path_buf(None)));
+                    ctx.kinds.lock().unwrap().push((k, cs, eff_m, child_seg.to_path_buf(None)));
                 }
                 let node = if level < ctx.keep_depth || cs >= ctx.keep_min {
                     Some(Node {
                         name: String::from_utf8_lossy(name_bytes).into_owned(),
-                        size: cs,
-                        count: cc,
-                        children: cch,
+                        size: cs, count: cc, children: cch,
                     })
                 } else {
                     None
                 };
-                Some((cs, cc, node))
+                Some((cs, cc, eff_m, node))
             })
             .collect();
         unsafe { libc::close(fd) };
-        for (cs, cc, node) in results {
+        for (cs, cc, cm, node) in results {
             size += cs;
             count += cc;
+            if cm > max_mtime { max_mtime = cm; }
             if let Some(n) = node {
                 children.push(n);
             }
@@ -406,7 +479,7 @@ fn walk(
             children.sort_unstable_by(|a, b| b.size.cmp(&a.size));
         }
     }
-    (size, count, children)
+    (size, count, max_mtime, children)
 }
 
 fn parse_size(s: &str) -> Result<u64, String> {
@@ -491,9 +564,20 @@ fn ago(ts: u64) -> String {
     }
 }
 
-fn new_ctx(dev: u64, cross: bool, apparent: bool, min_file: u64, keep_depth: usize, keep_min: u64, track_kinds: bool) -> Ctx {
+fn new_ctx(
+    dev: u64,
+    cross: bool,
+    apparent: bool,
+    min_file: u64,
+    keep_depth: usize,
+    keep_min: u64,
+    track_kinds: bool,
+    fast_cache: Option<FastCache>,
+) -> Ctx {
     Ctx {
         dev, cross, apparent, min_file, keep_depth, keep_min, track_kinds,
+        fast_cache,
+        cache_hits: AtomicU64::new(0),
         seen_links: std::array::from_fn(|_| Mutex::new(HashSet::new())),
         big_files: Mutex::new(Vec::new()),
         kinds: Mutex::new(Vec::new()),
@@ -509,15 +593,26 @@ fn open_root(root: &Path) -> Option<(RawFd, u64)> {
     Some((fd, st.st_dev as u32 as u64))
 }
 
-fn measure_path(path: &Path, cross: bool, apparent: bool) -> Option<u64> {
+fn mtime_to_age_days(mtime: u64) -> Option<u64> {
+    if mtime == 0 { None } else { Some(history::now().saturating_sub(mtime) / 86400) }
+}
+
+/// Returns `(size_bytes, max_mtime_secs)` using deep traversal so staleness
+/// reflects the most recently modified file inside a directory.
+fn measure_path(path: &Path, cross: bool, apparent: bool) -> Option<(u64, u64)> {
     if path.is_file() {
         let md = std::fs::metadata(path).ok()?;
-        return Some(md.len());
+        let mt = md.modified().ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        return Some((md.len(), mt));
     }
     let (fd, dev) = open_root(path)?;
-    let ctx = new_ctx(dev, cross, apparent, 0, 0, u64::MAX, false);
+    let ctx = new_ctx(dev, cross, apparent, 0, 0, u64::MAX, false, None);
     let seg = PathSeg { parent: None, name: path.as_os_str().as_bytes() };
-    Some(walk(fd, &seg, 0, true, None, &ctx).0)
+    let (sz, _, max_mt, _) = walk(fd, &seg, 0, true, None, &ctx);
+    Some((sz, max_mt))
 }
 
 fn suggest_rule_cmd(path: &str) -> String {
@@ -525,6 +620,85 @@ fn suggest_rule_cmd(path: &str) -> String {
     let parent = p.parent().map(|x| x.display().to_string()).unwrap_or_else(|| "*".into());
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("*");
     format!("hog rule set --scope '{}' --pattern '{}' --action <keep|clean|ask|ignore> --note '<why>'", parent, name)
+}
+
+/// Quick disk space, bloat, and rules overview (ideal first call for agents).
+fn run_status(min: u64, as_json: bool) {
+    let t = Instant::now();
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+    let disk = scan::disk_space(&home);
+    let all_rules = rules::load_global();
+    let discovered = checks::discover_all();
+    let apfs_snaps = checks::apfs_local_snapshots();
+
+    let measured: Vec<(checks::ResolvedCheck, u64, Option<u64>)> = discovered
+        .into_par_iter()
+        .filter_map(|rc| {
+            let (sz, mt) = measure_path(&rc.path, false, false)?;
+            if sz < min { return None; }
+            let age = mtime_to_age_days(mt).or_else(|| history::age_days(&rc.path.display().to_string()));
+            Some((rc, sz, age))
+        })
+        .collect();
+
+    let mut bloat_total = 0u64;
+    let mut safe_reclaimable = 0u64;
+    let mut ready_by_rules = 0u64;
+    let mut needs_decision = 0usize;
+    for (rc, sz, age) in &measured {
+        let ps = rc.path.display().to_string();
+        let ev = rules::evaluate(&all_rules, &ps, *sz, *age);
+        if ev.decision == Decision::Ignored { continue; }
+        bloat_total += *sz;
+        if rc.def.safety == "safe" && ev.decision != Decision::Protected { safe_reclaimable += *sz; }
+        match ev.decision {
+            Decision::ReadyToClean => ready_by_rules += *sz,
+            Decision::NeedsDecision => needs_decision += 1,
+            _ => {}
+        }
+    }
+    let learned_spots = history::hotspots(50, min, &all_rules).len();
+    let elapsed = t.elapsed().as_secs_f64();
+
+    if as_json {
+        let disk_val = match disk {
+            Some((tot, avail)) => Val::obj(vec![
+                ("total_bytes", Val::UInt(tot)),
+                ("total_human", Val::Str(human(tot))),
+                ("available_bytes", Val::UInt(avail)),
+                ("available_human", Val::Str(human(avail))),
+                ("used_percent", Val::Num(if tot > 0 { ((tot - avail) as f64 / tot as f64 * 1000.0).round() / 10.0 } else { 0.0 })),
+            ]),
+            None => Val::Null,
+        };
+        println!("{}", Val::obj(vec![
+            ("elapsed_secs", Val::Num((elapsed * 1000.0).round() / 1000.0)),
+            ("disk", disk_val),
+            ("rules_count", Val::UInt(all_rules.len() as u64)),
+            ("learned_hotspots", Val::UInt(learned_spots as u64)),
+            ("known_bloat_bytes", Val::UInt(bloat_total)),
+            ("known_bloat_human", Val::Str(human(bloat_total))),
+            ("safe_reclaimable_bytes", Val::UInt(safe_reclaimable)),
+            ("safe_reclaimable_human", Val::Str(human(safe_reclaimable))),
+            ("ready_by_rules_bytes", Val::UInt(ready_by_rules)),
+            ("ready_by_rules_human", Val::Str(human(ready_by_rules))),
+            ("needs_decision_count", Val::UInt(needs_decision as u64)),
+            ("apfs_local_snapshots", Val::UInt(apfs_snaps.len() as u64)),
+        ]).to_json_pretty());
+        return;
+    }
+
+    println!("\nhog status ({:.2}s):", elapsed);
+    if let Some((tot, avail)) = disk {
+        let pct = if tot > 0 { (tot - avail) as f64 / tot as f64 * 100.0 } else { 0.0 };
+        println!("  Disk:            {} available of {} ({:.1}% used)", human(avail), human(tot), pct);
+    }
+    println!("  Known bloat:     {} ({} safe to clean, {} ready via rules)", human(bloat_total), human(safe_reclaimable), human(ready_by_rules));
+    println!("  Rules:           {} configured ({} checks need decision)", all_rules.len(), needs_decision);
+    println!("  Learned spots:   {} tracked hotspots", learned_spots);
+    if !apfs_snaps.is_empty() {
+        println!("  APFS snapshots:  {} local Time Machine snapshots (run `hog check` for details)", apfs_snaps.len());
+    }
 }
 
 /// Built-in smart bloat checks (Chrome Service Worker bug, Xcode, Electron, caches, etc.).
@@ -535,14 +709,19 @@ fn run_check(min: u64, category: Option<&str>, no_save: bool, as_json: bool) {
         .filter(|c| category.is_none_or(|cat| c.def.category.eq_ignore_ascii_case(cat)))
         .collect();
     let all_rules = rules::load_global();
+    let apfs_snaps = if category.is_none_or(|c| c.eq_ignore_ascii_case("system")) {
+        checks::apfs_local_snapshots()
+    } else {
+        Vec::new()
+    };
 
     let mut measured: Vec<(checks::ResolvedCheck, u64, Option<u64>)> = discovered
         .into_par_iter()
         .filter_map(|rc| {
-            let sz = measure_path(&rc.path, false, false)?;
+            let (sz, mt) = measure_path(&rc.path, false, false)?;
             if sz < min { return None; }
             let ps = rc.path.display().to_string();
-            let age = history::age_days(&ps);
+            let age = mtime_to_age_days(mt).or_else(|| history::age_days(&ps));
             Some((rc, sz, age))
         })
         .collect();
@@ -555,9 +734,9 @@ fn run_check(min: u64, category: Option<&str>, no_save: bool, as_json: bool) {
     let mut safe_total = 0u64;
 
     if !as_json {
-        if measured.is_empty() {
+        if measured.is_empty() && apfs_snaps.is_empty() {
             println!("No known bloat spots >= {} found ({:.2}s).", human(min), elapsed);
-        } else {
+        } else if !measured.is_empty() {
             println!("\nBuilt-in bloat checks, measured in {:.2}s:", elapsed);
             println!("{:>7} {:<8} {:<10} {:<24} {}", "size", "safety", "category", "check", "path");
         }
@@ -609,10 +788,19 @@ fn run_check(min: u64, category: Option<&str>, no_save: bool, as_json: bool) {
             ("total_human", Val::Str(human(total))),
             ("safe_reclaimable_bytes", Val::UInt(safe_total)),
             ("safe_reclaimable_human", Val::Str(human(safe_total))),
+            ("apfs_local_snapshots", Val::Arr(apfs_snaps.iter().map(|s| Val::Str(s.clone())).collect())),
             ("checks", Val::Arr(json_items)),
         ]).to_json_pretty());
-    } else if !measured.is_empty() {
-        println!("\nTotal across known bloat spots: {} ({} marked safe to clean).", human(total), human(safe_total));
+    } else {
+        if !apfs_snaps.is_empty() {
+            println!("\nAPFS local Time Machine snapshots ({} found — can hold 10–50+ GB of purgeable space):", apfs_snaps.len());
+            for s in apfs_snaps.iter().take(5) { println!("  {s}"); }
+            if apfs_snaps.len() > 5 { println!("  ... and {} more", apfs_snaps.len() - 5); }
+            println!("  Reclaim with: `tmutil thinlocalsnapshots / 20000000000 4`");
+        }
+        if !measured.is_empty() {
+            println!("\nTotal across known bloat spots: {} ({} marked safe to clean).", human(total), human(safe_total));
+        }
     }
 
     if !no_save && !save.is_empty() {
@@ -639,9 +827,10 @@ fn run_hot(top: usize, min: u64, no_save: bool, cross: bool, apparent: bool, as_
     let t = Instant::now();
     let results: Vec<(usize, Option<u64>, Option<u64>)> = spots.par_iter().enumerate().map(|(i, s)| {
         let p = Path::new(&s.path);
-        let sz = measure_path(p, cross, apparent);
-        let age = if sz.is_some() { history::age_days(&s.path) } else { None };
-        (i, sz, age)
+        match measure_path(p, cross, apparent) {
+            Some((sz, mt)) => (i, Some(sz), mtime_to_age_days(mt).or_else(|| history::age_days(&s.path))),
+            None => (i, None, None),
+        }
     }).collect();
     let elapsed = t.elapsed().as_secs_f64();
 
@@ -736,12 +925,12 @@ fn collect_candidates(paths: &[PathBuf], hot: bool, use_checks: bool, min: u64, 
         let clean_stats = history::load_clean_stats();
         let discovered = checks::discover_all();
         let mut cands: Vec<Candidate> = discovered.into_par_iter().filter_map(|rc| {
-            let sz = measure_path(&rc.path, cross, false)?;
+            let (sz, mt) = measure_path(&rc.path, cross, false)?;
             if sz < min { return None; }
             let ps = rc.path.display().to_string();
             let cc = clean_stats.get(&ps).map(|x| x.count).unwrap_or(0);
             Some(Candidate {
-                age_days: history::age_days(&ps),
+                age_days: mtime_to_age_days(mt).or_else(|| history::age_days(&ps)),
                 path: ps,
                 size: sz,
                 kind: Some(rc.def.id.to_string()),
@@ -758,9 +947,9 @@ fn collect_candidates(paths: &[PathBuf], hot: bool, use_checks: bool, min: u64, 
         let spot_paths: Vec<PathBuf> = spots.iter().map(|s| PathBuf::from(&s.path)).collect();
         let all_rules = rules::load_for_paths(&spot_paths);
         let mut cands: Vec<Candidate> = spots.par_iter().filter_map(|s| {
-            let sz = measure_path(Path::new(&s.path), cross, false)?;
+            let (sz, mt) = measure_path(Path::new(&s.path), cross, false)?;
             if sz < min && s.seen > 0 { return None; }
-            let age = history::age_days(&s.path);
+            let age = mtime_to_age_days(mt).or_else(|| history::age_days(&s.path));
             Some(Candidate {
                 path: s.path.clone(),
                 size: sz,
@@ -782,19 +971,19 @@ fn collect_candidates(paths: &[PathBuf], hot: bool, use_checks: bool, min: u64, 
     for root in &scan_paths {
         let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
         let Some((fd, dev)) = open_root(&root) else { continue; };
-        let ctx = new_ctx(dev, cross, false, 0, 2, min, true);
+        let ctx = new_ctx(dev, cross, false, 0, 2, min, true, None);
         let seg = PathSeg { parent: None, name: root.as_os_str().as_bytes() };
-        let (size, count, children) = walk(fd, &seg, 0, false, None, &ctx);
+        let (size, count, _, children) = walk(fd, &seg, 0, false, None, &ctx);
         let tree = Node { name: root.display().to_string(), size, count, children };
 
-        // 1. Add all detected build/cache/dependency kind folders >= min
-        for (k, sz, p) in ctx.kinds.into_inner().unwrap() {
+        // 1. Add all detected build/cache/dependency kind folders >= min (with deep mtime!)
+        for (k, sz, mt, p) in ctx.kinds.into_inner().unwrap() {
             if sz < min { continue; }
             let ps = p.display().to_string();
             if seen.insert(ps.clone()) {
                 let cc = clean_stats.get(&ps).map(|x| x.count).unwrap_or(0);
                 cands.push(Candidate {
-                    age_days: history::age_days(&ps),
+                    age_days: mtime_to_age_days(mt).or_else(|| history::age_days(&ps)),
                     path: ps,
                     size: sz,
                     kind: Some(k.to_string()),
@@ -903,7 +1092,7 @@ fn run_plan(paths: &[PathBuf], hot: bool, use_checks: bool, min: u64, top: usize
     }
 }
 
-fn run_clean(paths: &[PathBuf], hot: bool, use_checks: bool, apply: bool, only_id: Option<&str>, min: u64, top: usize, cross: bool, as_json: bool) {
+fn run_clean(paths: &[PathBuf], hot: bool, use_checks: bool, apply: bool, use_trash: bool, only_id: Option<&str>, min: u64, top: usize, cross: bool, as_json: bool) {
     let (cands, all_rules) = collect_candidates(paths, hot, use_checks, min, top, cross);
     let mut actions = Vec::new();
     let mut total_reclaimed = 0u64;
@@ -921,13 +1110,27 @@ fn run_clean(paths: &[PathBuf], hot: bool, use_checks: bool, apply: bool, only_i
             match rule.action {
                 Action::Clean => {
                     let p = Path::new(&c.path);
-                    let res = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
-                    match res {
-                        Ok(()) => {
-                            let _ = history::record_clean(&c.path, c.size, &rule.id);
-                            total_reclaimed += c.size;
+                    if let Err(msg) = rules::check_delete_safety(p) {
+                        status = format!("blocked: {msg}");
+                        reclaimed = 0;
+                    } else if use_trash {
+                        match rules::move_to_trash(p) {
+                            Ok(_) => {
+                                status = "trashed".into();
+                                let _ = history::record_clean(&c.path, c.size, &rule.id);
+                                total_reclaimed += c.size;
+                            }
+                            Err(e) => { status = format!("error: {e}"); reclaimed = 0; }
                         }
-                        Err(e) => { status = format!("error: {e}"); reclaimed = 0; }
+                    } else {
+                        let res = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+                        match res {
+                            Ok(()) => {
+                                let _ = history::record_clean(&c.path, c.size, &rule.id);
+                                total_reclaimed += c.size;
+                            }
+                            Err(e) => { status = format!("error: {e}"); reclaimed = 0; }
+                        }
                     }
                 }
                 Action::Run => {
@@ -939,7 +1142,7 @@ fn run_clean(paths: &[PathBuf], hot: bool, use_checks: bool, apply: bool, only_i
                         let out = Command::new("sh").arg("-c").arg(cmd).current_dir(&c.path).output();
                         match out {
                             Ok(o) if o.status.success() => {
-                                let after = measure_path(Path::new(&c.path), cross, false).unwrap_or(0);
+                                let after = measure_path(Path::new(&c.path), cross, false).map(|(s, _)| s).unwrap_or(0);
                                 reclaimed = c.size.saturating_sub(after);
                                 let _ = history::record_clean(&c.path, reclaimed, &rule.id);
                                 total_reclaimed += reclaimed;
@@ -1084,12 +1287,38 @@ fn run_rule(cmd: RuleCmd, as_json: bool) {
                 }
             }
         }
+        RuleCmd::Init { preset } => {
+            match rules::init_preset(&preset) {
+                Ok(added) => {
+                    if as_json {
+                        println!("{}", Val::obj(vec![
+                            ("preset", Val::Str(preset)),
+                            ("rules_file", Val::Str(rules::global_rules_path().display().to_string())),
+                            ("added_count", Val::UInt(added.len() as u64)),
+                            ("added", Val::Arr(added.iter().map(|r| r.to_val()).collect())),
+                        ]).to_json_pretty());
+                    } else if added.is_empty() {
+                        println!("All rules from preset '{preset}' are already configured.");
+                    } else {
+                        println!("Added {} starter rules from preset '{preset}' to {}:", added.len(), rules::global_rules_path().display());
+                        for r in &added {
+                            println!("  {:<28} {:<6} {}", r.id, r.action.as_str(), r.note);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("hog: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
         RuleCmd::Match { path, size, age } => {
             let canon = std::fs::canonicalize(&path).unwrap_or(path);
             let abs = canon.display().to_string();
             let list = rules::load_for_paths(&[canon.clone()]);
-            let sz = size.unwrap_or_else(|| measure_path(&canon, false, false).unwrap_or(0));
-            let age_d = age.or_else(|| history::age_days(&abs));
+            let measured = if size.is_none() || age.is_none() { measure_path(&canon, false, false) } else { None };
+            let sz = size.unwrap_or_else(|| measured.map(|(s, _)| s).unwrap_or(0));
+            let age_d = age.or_else(|| measured.and_then(|(_, mt)| mtime_to_age_days(mt))).or_else(|| history::age_days(&abs));
             let ev = rules::evaluate(&list, &abs, sz, age_d);
             if as_json {
                 println!("{}", Val::obj(vec![
@@ -1127,13 +1356,18 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
             eprintln!("hog: {}: {}", root.display(), std::io::Error::last_os_error());
             continue;
         };
+        let prev = history::latest(&key);
+        let fast_cache = if a.fast {
+            prev.as_ref().map(|p| FastCache { ts: p.ts, sizes: p.sizes.clone() })
+        } else {
+            None
+        };
         let min_file = if a.files > 0 { a.min } else { 0 };
-        let ctx = new_ctx(dev, a.cross_mounts, a.apparent, min_file, a.depth, history::RECORD_MIN, a.kinds);
+        let ctx = new_ctx(dev, a.cross_mounts, a.apparent, min_file, a.depth, history::RECORD_MIN, a.kinds, fast_cache);
         let root_seg = PathSeg { parent: None, name: root.as_os_str().as_bytes() };
-        let (size, count, children) = walk(fd, &root_seg, 0, false, None, &ctx);
+        let (size, count, _, children) = walk(fd, &root_seg, 0, false, None, &ctx);
         let tree = Node { name: key.clone(), size, count, children };
         let secs = t.elapsed().as_secs_f64();
-        let prev = history::latest(&key);
         let prev = prev.as_ref();
 
         let mut flat = Vec::new();
@@ -1175,9 +1409,9 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
                     ("delta", prev.map(|p| Val::Int(c.size as i64 - *p.sizes.get(&cp).unwrap_or(&0) as i64)).unwrap_or(Val::Null)),
                 ])
             }).collect();
-            let kinds_json: Vec<Val> = kinds.iter().filter(|x| x.1 >= a.min).take(a.top * 2).map(|(k, s, p)| {
+            let kinds_json: Vec<Val> = kinds.iter().filter(|x| x.1 >= a.min).take(a.top * 2).map(|(k, s, mt, p)| {
                 let ps = p.display().to_string();
-                let age = history::age_days(&ps);
+                let age = mtime_to_age_days(*mt).or_else(|| history::age_days(&ps));
                 let ev = rules::evaluate(&all_rules, &ps, *s, age);
                 Val::obj(vec![
                     ("kind", Val::Str((*k).into())),
@@ -1212,8 +1446,10 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
                 ("largest_files", Val::Arr(files_json)),
             ]));
         } else {
-            println!("\n{}  {}  ({} files, {:.2}s{}){}", human(tree.size), key, tree.count, secs,
+            let hits = ctx.cache_hits.load(Ordering::Relaxed);
+            println!("\n{}  {}  ({} files, {:.2}s{}{ }){}", human(tree.size), key, tree.count, secs,
                 match errors { 0 => String::new(), e => format!(", {e} unreadable") },
+                match hits { 0 => String::new(), h => format!(", {h} cached subtrees") },
                 match prev {
                     Some(p) => format!("  {} since last scan {}", { let d = change(Some(p), &key, tree.size); if d.is_empty() { "±0".into() } else { d } }, ago(p.ts)),
                     None => "  (first scan here: changes show from next time)".into(),
@@ -1230,7 +1466,7 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
             }
             if a.kinds && !kinds.is_empty() {
                 let mut tot: Vec<(&str, u64, usize)> = Vec::new();
-                for (k, s, _) in &kinds {
+                for (k, s, _, _) in &kinds {
                     match tot.iter_mut().find(|t| t.0 == *k) {
                         Some(t) => { t.1 += s; t.2 += 1; }
                         None => tot.push((k, *s, 1)),
@@ -1240,7 +1476,7 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
                 println!("\nBuild / dependency / cache folders (outermost only; run `hog plan` to evaluate rules):");
                 for (k, s, n) in tot.iter().filter(|t| t.1 >= a.min) {
                     println!("{:>7}  {:<14} in {} places", human(*s), k, n);
-                    for (_, s2, p) in kinds.iter().filter(|x| x.0 == *k && x.1 >= a.min).take(3) {
+                    for (_, s2, _, p) in kinds.iter().filter(|x| x.0 == *k && x.1 >= a.min).take(3) {
                         let ps = p.display().to_string();
                         let tag = match rules::match_best(&all_rules, &ps) {
                             Some(r) => format!("  [{}:{}]", r.action.as_str(), r.id),
@@ -1285,6 +1521,7 @@ fn main() {
     }
 
     match cli.cmd {
+        Some(Cmd::Status { min }) => run_status(min, cli.json),
         Some(Cmd::Hot { top, min, no_save, cross_mounts, apparent }) => {
             run_hot(top, min, no_save, cross_mounts, apparent, cli.json);
         }
@@ -1295,8 +1532,8 @@ fn main() {
         Some(Cmd::Plan { paths, hot, checks, min, top, cross_mounts }) => {
             run_plan(&paths, hot, checks, min, top, cross_mounts, cli.json);
         }
-        Some(Cmd::Clean { paths, hot, checks, apply, id, min, top, cross_mounts }) => {
-            run_clean(&paths, hot, checks, apply, id.as_deref(), min, top, cross_mounts, cli.json);
+        Some(Cmd::Clean { paths, hot, checks, apply, trash, id, min, top, cross_mounts }) => {
+            run_clean(&paths, hot, checks, apply, trash, id.as_deref(), min, top, cross_mounts, cli.json);
         }
         None => run_scan(&cli.scan, cli.json),
     }

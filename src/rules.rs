@@ -262,6 +262,102 @@ pub fn remove(path: &Path, id: &str) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// Hard safety guardrail before `hog clean --apply` deletes a path.
+/// Refuses system roots, `$HOME`, top-level user folders, `.git` directories,
+/// and git worktrees with uncommitted changes.
+pub fn check_delete_safety(path: &Path) -> Result<(), String> {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = canon.display().to_string();
+    let depth = canon.components().count();
+    if depth <= 2 {
+        return Err(format!("refusing to delete top-level path '{s}'"));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home_c = fs::canonicalize(&home).unwrap_or_else(|_| PathBuf::from(&home));
+        if canon == home_c {
+            return Err("refusing to delete $HOME".into());
+        }
+        for protected in ["Library", "Desktop", "Documents", "Downloads", "Pictures", "Movies", "Music"] {
+            if canon == home_c.join(protected) {
+                return Err(format!("refusing to delete protected home folder '~/{protected}'"));
+            }
+        }
+    }
+    if canon.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        return Err("refusing to delete .git directly (use action `run` with `git gc` instead)".into());
+    }
+    // Check if this directory is a git worktree with uncommitted changes.
+    if canon.is_dir() && canon.join(".git").exists() {
+        if let Ok(out) = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&canon)
+            .output()
+        {
+            if out.status.success() && !out.stdout.is_empty() {
+                return Err("refusing to delete dirty git worktree (uncommitted changes)".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Moves `path` to `~/.Trash` (with a unique suffix if a name collides) instead
+/// of permanently deleting it.
+pub fn move_to_trash(path: &Path) -> Result<PathBuf, String> {
+    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
+    let trash = PathBuf::from(home).join(".Trash");
+    fs::create_dir_all(&trash).map_err(|e| e.to_string())?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("hog-item");
+    let mut dest = trash.join(name);
+    if dest.exists() {
+        let ts = history::now();
+        dest = trash.join(format!("{name}-hog-{ts}"));
+    }
+    fs::rename(path, &dest).map_err(|e| format!("move to Trash failed: {e}"))?;
+    Ok(dest)
+}
+
+/// Seeds starter rules for a preset without overwriting any existing rules
+/// matching the same `(scope, pattern)`. Returns the list of newly added rules.
+pub fn init_preset(preset: &str) -> Result<Vec<Rule>, String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() {
+        return Err("HOME is not set".into());
+    }
+    let h = |rel: &str| format!("{}/{}", home.trim_end_matches('/'), rel);
+    let ts = history::now();
+
+    let defs: Vec<Rule> = match preset {
+        "dev-mac" | "default" => vec![
+            Rule { id: "preset--next".into(), scope: "*".into(), pattern: ".next".into(), action: Action::Clean, cmd: None, max_size: Some(200 << 20), max_age_days: Some(7), note: "Next.js build cache (stale >7d)".into(), source: "preset".into(), updated_at: ts },
+            Rule { id: "preset--uv-cache".into(), scope: h(".cache/uv"), pattern: "*".into(), action: Action::Run, cmd: Some("uv cache prune --force".into()), max_size: Some(1 << 30), max_age_days: None, note: "Python uv wheel cache".into(), source: "preset".into(), updated_at: ts },
+            Rule { id: "preset--pnpm-store".into(), scope: h("Library/pnpm/store"), pattern: "*".into(), action: Action::Run, cmd: Some("pnpm store prune".into()), max_size: Some(1 << 30), max_age_days: None, note: "pnpm global store".into(), source: "preset".into(), updated_at: ts },
+            Rule { id: "preset--npm-cache".into(), scope: h(".npm/_cacache"), pattern: "*".into(), action: Action::Run, cmd: Some("npm cache clean --force".into()), max_size: Some(500 << 20), max_age_days: None, note: "npm download cache".into(), source: "preset".into(), updated_at: ts },
+            Rule { id: "preset--chrome-caches".into(), scope: h("Library/Caches/Google/Chrome"), pattern: "*".into(), action: Action::Clean, cmd: None, max_size: Some(1 << 30), max_age_days: None, note: "Chrome HTTP/Code disk caches".into(), source: "preset".into(), updated_at: ts },
+            Rule { id: "preset--google-updater-crx".into(), scope: h("Library/Application Support/Google/GoogleUpdater/crx_cache"), pattern: "*".into(), action: Action::Clean, cmd: None, max_size: Some(256 << 20), max_age_days: None, note: "GoogleUpdater cached archives".into(), source: "preset".into(), updated_at: ts },
+            Rule { id: "preset--xcode-derived-data".into(), scope: h("Library/Developer/Xcode/DerivedData"), pattern: "*".into(), action: Action::Clean, cmd: None, max_size: Some(2 << 30), max_age_days: Some(14), note: "Xcode DerivedData (stale >14d)".into(), source: "preset".into(), updated_at: ts },
+            Rule { id: "preset--gradle-caches".into(), scope: h(".gradle/caches"), pattern: "*".into(), action: Action::Clean, cmd: None, max_size: Some(2 << 30), max_age_days: Some(30), note: "Gradle caches (stale >30d)".into(), source: "preset".into(), updated_at: ts },
+            Rule { id: "preset--cursor-cached-data".into(), scope: h("Library/Application Support/Cursor/CachedData"), pattern: "*".into(), action: Action::Clean, cmd: None, max_size: Some(256 << 20), max_age_days: None, note: "Cursor V8 bytecode cache".into(), source: "preset".into(), updated_at: ts },
+        ],
+        other => return Err(format!("unknown preset '{other}' (available: dev-mac)")),
+    };
+
+    let path = global_rules_path();
+    let mut existing = load_file(&path, None);
+    let mut added = Vec::new();
+    for r in defs {
+        let dup = existing.iter().any(|e| e.id == r.id || (e.scope == r.scope && e.pattern == r.pattern));
+        if !dup {
+            existing.push(r.clone());
+            added.push(r);
+        }
+    }
+    if !added.is_empty() {
+        save_file(&path, &existing).map_err(|e| e.to_string())?;
+    }
+    Ok(added)
+}
+
 /// Simple glob matcher supporting `*` (any chars) and `?` (single char).
 fn glob_match(pat: &str, text: &str) -> bool {
     let (p, t) = (pat.as_bytes(), text.as_bytes());
@@ -491,5 +587,13 @@ mod tests {
         let loaded = load_file(&tmp, None);
         assert_eq!(loaded.len(), 2);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn safety_guardrail_blocks_roots_and_git() {
+        assert!(check_delete_safety(Path::new("/")).is_err());
+        assert!(check_delete_safety(Path::new("/Users")).is_err());
+        assert!(check_delete_safety(Path::new("/tmp/repo/.git")).is_err());
+        assert!(check_delete_safety(Path::new("/tmp/repo/target")).is_ok());
     }
 }

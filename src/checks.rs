@@ -364,6 +364,33 @@ pub fn discover_all() -> Vec<ResolvedCheck> {
     out
 }
 
+/// Lists macOS APFS local Time Machine snapshots on `/` (which can quietly
+/// hold 10–50+ GB of purgeable space). Returns empty on non-macOS or error.
+pub fn apfs_local_snapshots() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(out) = std::process::Command::new("tmutil")
+            .args(["listlocalsnapshots", "/"])
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("com.apple."))
+            .map(|l| l.to_string())
+            .collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

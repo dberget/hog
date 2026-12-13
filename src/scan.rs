@@ -2,8 +2,10 @@
 //! returns names, types, entry counts and sizes for many entries at once, so
 //! there is no per-file lstat. Elsewhere it falls back to readdir + fstatat.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind { File, Dir, Other }
@@ -15,8 +17,23 @@ pub struct Entry<'a> {
     pub ino: u64,
     pub nlink: u32,
     pub size: u64, // allocated bytes (or apparent bytes when apparent=true)
+    /// Modification time in Unix seconds.
+    pub mtime: u64,
     /// Number of entries inside a directory (excluding . and ..), when known.
     pub dir_entries: Option<u32>,
+}
+
+/// Returns `(total_bytes, available_bytes)` for the filesystem containing `path`.
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut sv) } != 0 {
+        return None;
+    }
+    let frsize = sv.f_frsize as u64;
+    let total = (sv.f_blocks as u64).saturating_mul(frsize);
+    let avail = (sv.f_bavail as u64).saturating_mul(frsize);
+    Some((total, avail))
 }
 
 /// Open `name` relative to the directory fd `parent` (or an absolute/relative
@@ -38,6 +55,7 @@ mod imp {
     const CMN_NAME: u32 = 0x0000_0001;
     const CMN_DEVID: u32 = 0x0000_0002;
     const CMN_OBJTYPE: u32 = 0x0000_0008;
+    const CMN_MODTIME: u32 = 0x0000_0400;
     const CMN_FILEID: u32 = 0x0200_0000;
     const CMN_ERROR: u32 = 0x2000_0000;
     const CMN_RETURNED: u32 = 0x8000_0000;
@@ -66,7 +84,7 @@ mod imp {
     pub fn list(fd: RawFd, apparent: bool, expected: Option<u32>, mut f: impl FnMut(Entry<'_>)) -> bool {
         let al = AttrList {
             bitmapcount: ATTR_BIT_MAP_COUNT, reserved: 0,
-            commonattr: CMN_RETURNED | CMN_ERROR | CMN_NAME | CMN_DEVID | CMN_OBJTYPE | CMN_FILEID,
+            commonattr: CMN_RETURNED | CMN_ERROR | CMN_NAME | CMN_DEVID | CMN_OBJTYPE | CMN_MODTIME | CMN_FILEID,
             volattr: 0,
             dirattr: DIR_ENTRYCOUNT | if apparent { 0 } else { DIR_ALLOCSIZE },
             fileattr: FILE_LINKCOUNT | if apparent { FILE_TOTALSIZE } else { FILE_ALLOCSIZE },
@@ -106,10 +124,16 @@ mod imp {
                         if r_cmn & CMN_DEVID != 0 { dev = rd(q as *const i32) as u32 as u64; q = q.add(4); }
                         let mut objtype = 0u32;
                         if r_cmn & CMN_OBJTYPE != 0 { objtype = rd(q as *const u32); q = q.add(4); }
+                        let mut mtime = 0u64;
+                        if r_cmn & CMN_MODTIME != 0 {
+                            let ts = rd(q as *const libc::timespec);
+                            mtime = ts.tv_sec.max(0) as u64;
+                            q = q.add(std::mem::size_of::<libc::timespec>());
+                        }
                         let mut ino = 0u64;
                         if r_cmn & CMN_FILEID != 0 { ino = rd(q as *const u64); q = q.add(8); }
                         let mut e = Entry {
-                            name, dev, ino, nlink: 1, size: 0, dir_entries: None,
+                            name, dev, ino, nlink: 1, size: 0, mtime, dir_entries: None,
                             kind: match objtype { VREG => Kind::File, VDIR => Kind::Dir, _ => Kind::Other },
                         };
                         if r_dir & DIR_ENTRYCOUNT != 0 { e.dir_entries = Some(rd(q as *const u32)); q = q.add(4); }
@@ -157,6 +181,7 @@ mod imp {
                 kind: if fmt == libc::S_IFDIR { Kind::Dir } else if fmt == libc::S_IFREG { Kind::File } else { Kind::Other },
                 dev: st.st_dev as u64, ino: st.st_ino as u64, nlink: st.st_nlink as u32,
                 size: if apparent { st.st_size as u64 } else { st.st_blocks as u64 * 512 },
+                mtime: st.st_mtime.max(0) as u64,
                 dir_entries: None,
             });
         }

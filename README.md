@@ -77,11 +77,20 @@ Requires Rust (edition 2024). Zero runtime dependencies; produces a ~1 MB native
 ## Quick Start
 
 ```bash
+# One-shot disk space, bloat, and rules overview
+hog status
+
 # Scan a directory (saves a snapshot so future runs show deltas)
 hog ~/github
 
-# Run built-in bloat checks (Chrome Service Worker bug, Xcode, caches, etc.)
+# Fast rescan reusing unchanged node_modules/.venv/Pods/.git/objects from the last snapshot
+hog --fast ~/github
+
+# Run built-in bloat checks (Chrome Service Worker bug, Xcode, Electron, caches, APFS snapshots)
 hog check
+
+# Seed starter rules for safe macOS/dev caches
+hog rule init --preset dev-mac
 
 # Re-measure only learned hotspots & rule targets
 hog hot
@@ -94,12 +103,16 @@ hog plan --checks
 hog clean ~/github
 hog clean --checks
 
-# Execute approved `clean` and `run` rules
-hog clean ~/github --apply
+# Execute approved `clean` and `run` rules (add --trash to move to ~/.Trash instead of rm -rf)
+hog clean ~/github --apply --trash
 hog clean --checks --apply
 ```
 
 Add `--json` to any command for machine-readable output.
+
+## Agent Skill
+
+This repo ships a ready-to-use [`SKILL.md`](SKILL.md) for AI coding agents (Claude Code, Antigravity, Cursor, Codex) documenting the full `hog status --json` → `hog plan --json` → `hog rule set` → `hog clean --apply` loop.
 
 ## Agent Workflow
 
@@ -180,7 +193,14 @@ Filter with `--category <browser|electron|xcode|packages|containers|ai|system>` 
 - **Xcode**: `DerivedData`, `iOS DeviceSupport`, `Archives`, `CoreSimulator/Devices` & `Caches`.
 - **Packages**: Homebrew, pnpm, npm, bun, Cargo (`registry/cache` & `registry/src`), uv, pip, Gradle, Go mod cache.
 - **Containers & AI**: Docker Desktop VMs, OrbStack, Hugging Face cache, Ollama models.
-- **System**: `~/Library/Logs`, `~/.Trash`.
+- **System**: `~/Library/Logs`, `~/.Trash`, and macOS **APFS local Time Machine snapshots** (`tmutil listlocalsnapshots /`).
+
+## Safety Guardrails
+
+- `hog clean` is dry-run by default and **never** deletes `keep`, `ask`, or unruled paths.
+- Hard-blocks deleting `/`, `$HOME`, top-level home folders (`Desktop`, `Documents`, `Downloads`, `Library`), `.git` directories, and dirty git worktrees with uncommitted changes.
+- `--max-age` uses **deep `mtime`** (the newest file anywhere inside the folder), so active projects aren't mistaken for stale ones.
+- Pass `--trash` to `hog clean --apply` to move items to `~/.Trash` instead of permanent removal.
 
 ## Data Storage
 
