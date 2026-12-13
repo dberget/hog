@@ -203,7 +203,7 @@ pub fn hotspots(limit: usize, min: u64, active_rules: &[Rule]) -> Vec<Spot> {
     // Also seed concrete rule targets (clean/run/ask) that exist on disk.
     let mut rule_targets: HashSet<String> = HashSet::new();
     for r in active_rules {
-        if matches!(r.action, Action::Clean | Action::Run | Action::Ask) {
+        if matches!(r.action, Action::Clean | Action::Run | Action::Ask | Action::Vault) {
             if let Some(p) = r.concrete_path() {
                 if Path::new(&p).exists() {
                     rule_targets.insert(p.clone());

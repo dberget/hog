@@ -22,6 +22,7 @@ mod history;
 mod json;
 mod rules;
 mod scan;
+mod vault;
 
 use json::Val;
 use rules::{Action, Decision, Rule};
@@ -173,6 +174,51 @@ enum Cmd {
         #[arg(short = 'x', long)]
         cross_mounts: bool,
     },
+    /// Quarantine/backup questionable files to a vault (e.g. Google Drive) with auto-expiry
+    Vault {
+        #[command(subcommand)]
+        action: VaultCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum VaultCmd {
+    /// Configure vault backup directory (e.g. Google Drive folder) and default TTL in days
+    Config {
+        /// Backup folder path (omit to display current config)
+        #[arg(long)]
+        path: Option<String>,
+        /// Default retention period in days before backups expire (default: 7)
+        #[arg(long)]
+        ttl: Option<u64>,
+    },
+    /// Offload a questionable file or folder into the vault
+    Put {
+        /// Path to offload into the vault
+        path: PathBuf,
+        /// Override retention TTL in days
+        #[arg(long)]
+        ttl: Option<u64>,
+        /// Optional note explaining why this was offloaded
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// List vaulted backups and their remaining days before expiry
+    List,
+    /// Restore a vaulted item back to its original path (adds a `keep` rule unless --no-keep)
+    Restore {
+        /// Vault item ID (from `hog vault list`)
+        id: String,
+        /// Don't automatically add a `keep` rule for the restored path
+        #[arg(long)]
+        no_keep: bool,
+    },
+    /// Delete vaulted backups past their TTL (dry-run unless --apply is passed)
+    Expire {
+        /// Actually delete expired backups from the vault
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -191,7 +237,7 @@ enum RuleCmd {
         /// Folder/file name (e.g. target), relative subpath (e.g. web/out/raw), glob (*.tif), or "*"
         #[arg(long)]
         pattern: String,
-        /// Action: keep, clean, ask, ignore, or run
+        /// Action: keep, clean, ask, ignore, run, or vault
         #[arg(long, value_parser = Action::parse)]
         action: Action,
         /// Shell command to execute when --action run (runs with cwd = matched folder)
@@ -658,6 +704,11 @@ fn run_status(min: u64, as_json: bool) {
         }
     }
     let learned_spots = history::hotspots(50, min, &all_rules).len();
+    let vstate = vault::load();
+    let now_ts = history::now();
+    let vault_bytes: u64 = vstate.items.iter().map(|i| i.size).sum();
+    let vault_expired: Vec<&vault::VaultItem> = vstate.items.iter().filter(|i| i.is_expired(now_ts)).collect();
+    let vault_expired_bytes: u64 = vault_expired.iter().map(|i| i.size).sum();
     let elapsed = t.elapsed().as_secs_f64();
 
     if as_json {
@@ -684,6 +735,12 @@ fn run_status(min: u64, as_json: bool) {
             ("ready_by_rules_human", Val::Str(human(ready_by_rules))),
             ("needs_decision_count", Val::UInt(needs_decision as u64)),
             ("apfs_local_snapshots", Val::UInt(apfs_snaps.len() as u64)),
+            ("vault_dir", vstate.vault_dir.clone().map(Val::Str).unwrap_or(Val::Null)),
+            ("vault_items", Val::UInt(vstate.items.len() as u64)),
+            ("vault_bytes", Val::UInt(vault_bytes)),
+            ("vault_human", Val::Str(human(vault_bytes))),
+            ("vault_expired_count", Val::UInt(vault_expired.len() as u64)),
+            ("vault_expired_bytes", Val::UInt(vault_expired_bytes)),
         ]).to_json_pretty());
         return;
     }
@@ -696,6 +753,10 @@ fn run_status(min: u64, as_json: bool) {
     println!("  Known bloat:     {} ({} safe to clean, {} ready via rules)", human(bloat_total), human(safe_reclaimable), human(ready_by_rules));
     println!("  Rules:           {} configured ({} checks need decision)", all_rules.len(), needs_decision);
     println!("  Learned spots:   {} tracked hotspots", learned_spots);
+    if vstate.vault_dir.is_some() || !vstate.items.is_empty() {
+        println!("  Vault:           {} items ({}, {} expired / {} purgeable)",
+            vstate.items.len(), human(vault_bytes), vault_expired.len(), human(vault_expired_bytes));
+    }
     if !apfs_snaps.is_empty() {
         println!("  APFS snapshots:  {} local Time Machine snapshots (run `hog check` for details)", apfs_snaps.len());
     }
@@ -1067,6 +1128,7 @@ fn run_plan(paths: &[PathBuf], hot: bool, use_checks: bool, min: u64, top: usize
         let r = ev.rule.unwrap();
         let how = match r.action {
             Action::Run => format!("run `{}`", r.cmd.as_deref().unwrap_or("")),
+            Action::Vault => "vault (offload to backup)".into(),
             _ => "delete".into(),
         };
         println!("{:>7}  [{:<18}]  {}  ({})", human(c.size), r.id, c.path, how);
@@ -1155,6 +1217,17 @@ fn run_clean(paths: &[PathBuf], hot: bool, use_checks: bool, apply: bool, use_tr
                         }
                     }
                 }
+                Action::Vault => {
+                    let p = Path::new(&c.path);
+                    match vault::put(p, c.size, None, rule.note.clone(), Some(rule.id.clone())) {
+                        Ok(item) => {
+                            status = format!("vaulted:{}", item.id);
+                            let _ = history::record_clean(&c.path, c.size, &rule.id);
+                            total_reclaimed += c.size;
+                        }
+                        Err(e) => { status = format!("error: {e}"); reclaimed = 0; }
+                    }
+                }
                 _ => continue,
             }
         } else {
@@ -1189,6 +1262,158 @@ fn run_clean(paths: &[PathBuf], hot: bool, use_checks: bool, apply: bool, use_tr
     } else {
         println!("\nDry-run: would reclaim {} across {} items. Re-run with `--apply` to execute.",
             human(total_reclaimed), actions.len());
+    }
+}
+
+fn run_vault(cmd: VaultCmd, as_json: bool) {
+    match cmd {
+        VaultCmd::Config { path, ttl } => {
+            if let Some(p) = path {
+                match vault::configure(&p, ttl) {
+                    Ok(st) => {
+                        if as_json {
+                            println!("{}", Val::obj(vec![
+                                ("vault_dir", st.vault_dir.map(Val::Str).unwrap_or(Val::Null)),
+                                ("default_ttl_days", Val::UInt(st.default_ttl_days)),
+                                ("manifest", Val::Str(vault::state_path().display().to_string())),
+                            ]).to_json_pretty());
+                        } else {
+                            println!("Configured vault: {} (default TTL: {}d)",
+                                st.vault_dir.as_deref().unwrap_or("-"), st.default_ttl_days);
+                        }
+                    }
+                    Err(e) => { eprintln!("hog: {e}"); std::process::exit(1); }
+                }
+            } else {
+                let mut st = vault::load();
+                if let Some(d) = ttl {
+                    st.default_ttl_days = d.max(1);
+                    if let Err(e) = vault::save(&st) {
+                        eprintln!("hog: {e}"); std::process::exit(1);
+                    }
+                }
+                if as_json {
+                    println!("{}", Val::obj(vec![
+                        ("vault_dir", st.vault_dir.map(Val::Str).unwrap_or(Val::Null)),
+                        ("default_ttl_days", Val::UInt(st.default_ttl_days)),
+                        ("items_count", Val::UInt(st.items.len() as u64)),
+                        ("manifest", Val::Str(vault::state_path().display().to_string())),
+                    ]).to_json_pretty());
+                } else {
+                    println!("vault_dir:        {}", st.vault_dir.as_deref().unwrap_or("(not configured)"));
+                    println!("default_ttl_days: {}", st.default_ttl_days);
+                    println!("items:            {}", st.items.len());
+                }
+            }
+        }
+        VaultCmd::Put { path, ttl, note } => {
+            let sz = measure_path(&path, false, false).map(|(s, _)| s).unwrap_or(0);
+            match vault::put(&path, sz, ttl, note, None) {
+                Ok(item) => {
+                    if as_json {
+                        println!("{}", Val::obj(vec![
+                            ("status", Val::Str("vaulted".into())),
+                            ("item", item.to_val()),
+                        ]).to_json_pretty());
+                    } else {
+                        let days = item.days_left(history::now());
+                        println!("Vaulted {} ({}) -> {} (id: {}, expires in ~{}d)",
+                            item.original_path, human(item.size), item.vault_path, item.id, days);
+                    }
+                }
+                Err(e) => { eprintln!("hog: {e}"); std::process::exit(1); }
+            }
+        }
+        VaultCmd::List => {
+            let st = vault::load();
+            let now = history::now();
+            if as_json {
+                let items: Vec<Val> = st.items.iter().map(|i| {
+                    Val::obj(vec![
+                        ("id", Val::Str(i.id.clone())),
+                        ("original_path", Val::Str(i.original_path.clone())),
+                        ("vault_path", Val::Str(i.vault_path.clone())),
+                        ("size", Val::UInt(i.size)),
+                        ("size_human", Val::Str(human(i.size))),
+                        ("backed_up_at", Val::UInt(i.backed_up_at)),
+                        ("expires_at", Val::UInt(i.expires_at)),
+                        ("expired", Val::Bool(i.is_expired(now))),
+                        ("days_left", Val::Int(i.days_left(now))),
+                        ("note", Val::Str(i.note.clone())),
+                    ])
+                }).collect();
+                println!("{}", Val::obj(vec![
+                    ("vault_dir", st.vault_dir.map(Val::Str).unwrap_or(Val::Null)),
+                    ("default_ttl_days", Val::UInt(st.default_ttl_days)),
+                    ("items", Val::Arr(items)),
+                ]).to_json_pretty());
+            } else if st.items.is_empty() {
+                println!("Vault is empty (dir: {}).", st.vault_dir.as_deref().unwrap_or("not configured"));
+            } else {
+                println!("{:>7} {:>9}  {:<32} {}", "size", "status", "id", "original_path");
+                for i in &st.items {
+                    let status = if i.is_expired(now) { "EXPIRED".into() } else { format!("{}d left", i.days_left(now)) };
+                    println!("{:>7} {:>9}  {:<32} {}", human(i.size), status, i.id, i.original_path);
+                    if !i.note.is_empty() { println!("        note: {}", i.note); }
+                }
+            }
+        }
+        VaultCmd::Restore { id, no_keep } => {
+            match vault::restore(&id, !no_keep) {
+                Ok((item, rule)) => {
+                    if as_json {
+                        println!("{}", Val::obj(vec![
+                            ("status", Val::Str("restored".into())),
+                            ("item", item.to_val()),
+                            ("keep_rule", rule.map(|r| r.to_val()).unwrap_or(Val::Null)),
+                        ]).to_json_pretty());
+                    } else {
+                        println!("Restored {} ({}) to {}", item.id, human(item.size), item.original_path);
+                        if let Some(r) = rule {
+                            println!("Added `keep` rule '{}' so hog remembers you needed this.", r.id);
+                        }
+                    }
+                }
+                Err(e) => { eprintln!("hog: {e}"); std::process::exit(1); }
+            }
+        }
+        VaultCmd::Expire { apply } => {
+            match vault::expire(apply) {
+                Ok(results) => {
+                    let total: u64 = results.iter().map(|r| r.reclaimed).sum();
+                    if as_json {
+                        let items: Vec<Val> = results.iter().map(|r| {
+                            Val::obj(vec![
+                                ("id", Val::Str(r.item.id.clone())),
+                                ("vault_path", Val::Str(r.item.vault_path.clone())),
+                                ("original_path", Val::Str(r.item.original_path.clone())),
+                                ("bytes", Val::UInt(r.reclaimed)),
+                                ("bytes_human", Val::Str(human(r.reclaimed))),
+                                ("status", Val::Str(r.status.clone())),
+                            ])
+                        }).collect();
+                        println!("{}", Val::obj(vec![
+                            ("applied", Val::Bool(apply)),
+                            ("reclaimed_bytes", Val::UInt(total)),
+                            ("reclaimed_human", Val::Str(human(total))),
+                            ("items", Val::Arr(items)),
+                        ]).to_json_pretty());
+                    } else if results.is_empty() {
+                        println!("No expired vault backups to purge.");
+                    } else {
+                        for r in &results {
+                            println!("{:>7}  [{:<15}]  {}  (was {})", human(r.reclaimed), r.status, r.item.id, r.item.original_path);
+                        }
+                        if apply {
+                            println!("\nPurged {} across {} expired backups.", human(total), results.len());
+                        } else {
+                            println!("\nDry-run: would purge {} across {} expired backups. Re-run with `--apply`.", human(total), results.len());
+                        }
+                    }
+                }
+                Err(e) => { eprintln!("hog: {e}"); std::process::exit(1); }
+            }
+        }
     }
 }
 
@@ -1535,6 +1760,7 @@ fn main() {
         Some(Cmd::Clean { paths, hot, checks, apply, trash, id, min, top, cross_mounts }) => {
             run_clean(&paths, hot, checks, apply, trash, id.as_deref(), min, top, cross_mounts, cli.json);
         }
+        Some(Cmd::Vault { action }) => run_vault(action, cli.json),
         None => run_scan(&cli.scan, cli.json),
     }
 }

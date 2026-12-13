@@ -167,6 +167,7 @@ This repo ships a ready-to-use [`SKILL.md`](SKILL.md) for AI coding agents (Clau
 | `keep` | Protected — never cleaned; shown with your note so agents don't re-ask. Always wins ties at equal specificity. |
 | `clean` | Safe to delete via `hog clean --apply` once `--max-size` and `--max-age` thresholds are met. |
 | `run` | Runs `--cmd <command>` inside the matched folder when `hog clean --apply` runs. |
+| `vault` | Offloads the matched file/folder to your configured quarantine vault (e.g. Google Drive) with auto-expiry. |
 | `ask` | Always surfaced under `needs_decision` so an agent asks before acting. |
 | `ignore` | Hidden from `hog hot`, `hog check`, and `hog plan`. |
 
@@ -182,6 +183,32 @@ Pass `--project` to `hog rule set` to write `.hogrules.json` directly inside a p
 hog rule list --scope ~/github/my-app
 hog rule match ~/github/my-app/target --size 2G --age 10
 hog rule rm global--target
+```
+
+## Quarantine Vault (`hog vault`)
+
+For questionable files you *think* you don't need—but want a safety net for—configure a vault directory (such as your Google Drive mount, iCloud Drive, or an external drive) with a TTL (default 7 days):
+
+```bash
+# Point hog at your Google Drive folder with a 7-day retention window
+hog vault config --path "~/Library/CloudStorage/GoogleDrive-you@gmail.com/My Drive/hog-vault" --ttl 7
+
+# Offload a questionable folder manually (cross-volume copy-verify-delete)
+hog vault put ~/github/my-project/old-exports --note "Old GIS export"
+
+# Or offload automatically via a `vault` rule
+hog rule set --scope ~/github/my-project --pattern 'old-exports' --action vault --max-age 14
+hog clean ~/github/my-project --apply
+
+# Check what's in the vault and how many days remain
+hog vault list
+
+# Needed it back? Restore to original path (auto-adds a `keep` rule!)
+hog vault restore <id>
+
+# Purge backups that sat untouched past their 7-day TTL
+hog vault expire          # dry-run
+hog vault expire --apply  # permanently delete expired backups
 ```
 
 ## Built-in Checks (`hog check`)
@@ -207,5 +234,6 @@ Filter with `--category <browser|electron|xcode|packages|containers|ai|system>` 
 By default `hog` stores its state in `~/.local/share/hog` (override with `HOG_HOME`):
 
 - `rules.json` — global rules
+- `vault.json` — quarantine vault config and backup manifest
 - `snapshots/<root-hash>/<timestamp>.tsv` — folder size snapshots (pruned to last 60 per root)
 - `events.tsv` — cleanup history and reclaimed byte totals

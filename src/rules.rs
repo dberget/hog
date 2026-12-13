@@ -18,6 +18,7 @@ pub enum Action {
     Ask,
     Ignore,
     Run,
+    Vault,
 }
 
 impl Action {
@@ -28,6 +29,7 @@ impl Action {
             Action::Ask => "ask",
             Action::Ignore => "ignore",
             Action::Run => "run",
+            Action::Vault => "vault",
         }
     }
     pub fn parse(s: &str) -> Result<Self, String> {
@@ -37,7 +39,8 @@ impl Action {
             "ask" | "prompt" => Ok(Action::Ask),
             "ignore" | "hide" => Ok(Action::Ignore),
             "run" | "cmd" => Ok(Action::Run),
-            other => Err(format!("unknown action '{other}' (expected: keep, clean, ask, ignore, run)")),
+            "vault" | "backup" | "quarantine" => Ok(Action::Vault),
+            other => Err(format!("unknown action '{other}' (expected: keep, clean, ask, ignore, run, vault)")),
         }
     }
     /// Safety priority for tie-breaking at equal specificity: Keep always wins.
@@ -46,6 +49,7 @@ impl Action {
             Action::Keep => 5,
             Action::Ask => 4,
             Action::Ignore => 3,
+            Action::Vault => 2,
             Action::Run => 2,
             Action::Clean => 1,
         }
@@ -492,7 +496,7 @@ pub fn evaluate<'a>(rules: &'a [Rule], abs_path: &str, size: u64, age_days: Opti
             rule: Some(rule),
             reason: if rule.note.is_empty() { format!("rule '{}' requires confirmation", rule.id) } else { rule.note.clone() },
         },
-        Action::Clean | Action::Run => {
+        Action::Clean | Action::Run | Action::Vault => {
             if let Some(max_sz) = rule.max_size {
                 if size < max_sz {
                     return EvalResult {

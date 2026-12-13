@@ -49,7 +49,7 @@ Whenever the user answers how to handle a folder (e.g. "keep my raw datasets", "
 hog rule set \
   --scope '/path/to/project' \
   --pattern 'subpath/or/name' \
-  --action <keep|clean|ask|ignore|run> \
+  --action <keep|clean|ask|ignore|run|vault> \
   [--cmd '<shell command>'] \
   [--max-size 1G] \
   [--max-age 14] \
@@ -59,7 +59,19 @@ hog rule set \
 
 Pass `--project` to store the rule in `<scope>/.hogrules.json` instead of global `~/.local/share/hog/rules.json`.
 
-## 5. Safely Reclaim Space
+## 5. Quarantine Vault (Backup with Auto-Expiry)
+
+For questionable files the user isn't 100% sure about deleting, offload them to their configured vault (e.g. Google Drive) with a 7-day TTL:
+
+```bash
+hog vault config --path '<google-drive-or-backup-dir>' --ttl 7 --json
+hog vault put '<path>' --ttl 7 --note '<why>' --json
+hog vault list --json
+hog vault restore <id> --json   # pulls back to original path and adds a `keep` rule
+hog vault expire --apply --json # deletes backups untouched past their TTL
+```
+
+## 6. Safely Reclaim Space
 
 Always preview first (dry-run is the default), then apply only after user confirmation or matching an already-approved rule:
 
