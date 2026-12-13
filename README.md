@@ -12,15 +12,59 @@ A fast, self-learning, agent-friendly disk space CLI written in Rust.
 - **Per-project & per-folder rules**: Define `keep`, `clean`, `ask`, `ignore`, or `run` rules globally (`~/.local/share/hog/rules.json`) or per repo (`.hogrules.json`) with size and staleness thresholds. `keep` always wins ties.
 - **Smart built-in bloat checks**: `hog check` scans 35+ notorious disk hogs in parallel — including the Chrome Service Worker `CacheStorage` bug, Chrome's silent on-device AI models, Electron app caches (Slack/Discord/VS Code/Cursor), Xcode `DerivedData`/Simulators, package manager caches, Docker/OrbStack, and local AI model caches.
 
-## Benchmark
+## Benchmarks
 
-Measured on macOS (Apple Silicon, APFS) scanning `/Users/davidberget/github` (**1,136,000+ files**, **127 GB**):
+Machine: Apple M3 Pro (11 cores: 5 performance + 6 efficiency), 18 GB RAM, internal SSD, APFS, macOS 26.7. Caches were warm: each tree had been scanned at least once before. Times are wall clock.
 
-| Tool | Wall time | User CPU | Peak RSS |
-| --- | ---: | ---: | ---: |
-| `du -sk` | ~38.3s | — | — |
-| `hog` (full scan) | **~4.0s** (~9.5× faster) | **0.16s** | **~12–17 MB** |
-| `hog hot` (learned hotspots) | **< 0.5s** | — | — |
+**A whole home folder: 290G, 3.56M files**
+
+| Tool | Time |
+|---|---|
+| `hog` v1 (`std::fs::read_dir` + `lstat` per entry) | 36.8s |
+| `hog` v2 (`getattrlistbulk`) | 29.2s |
+| **`hog` (current: `DIR_ENTRYCOUNT` + zero-copy + pruned tree)** | **19.1s** |
+
+**A tree of code projects: 127G, 1.13M files**
+
+| Tool | Run 1 | Run 2 | User CPU | Peak RSS |
+|---|---:|---:|---:|---:|
+| `du -sk` | 43.8s | 38.3s | — | — |
+| `hog` v1 (`read_dir` + `lstat`) | 6.7s | 6.1s | — | — |
+| `hog` v2 (`getattrlistbulk`) | 4.6s | 5.8s | 0.35s | 25.1 MB |
+| **`hog` (current)** | **4.0s** | **4.3s** | **0.16s** | **11.5–17.5 MB** |
+
+That is ~9–11× faster than `du`, with user-space CPU and peak memory cut roughly in half vs. v2.
+
+**Built-in checks & learned hotspots**
+
+| Command | Scope | Time |
+|---|---|---:|
+| `hog check` | 35+ known bloat spots (Chrome, Xcode, Electron, caches) | **5.1s** |
+| `hog hot` | Learned hotspots & rule targets | **< 0.5s** |
+
+**Thread count** (same 127G tree; `RAYON_NUM_THREADS`)
+
+| Threads | Wall | User CPU | System CPU |
+|---:|---:|---:|---:|
+| 4 | 12.0s | 0.19s | 7.4s |
+| 6 | 9.4s | 0.22s | 8.6s |
+| 8 | 6.6s | 0.22s | 9.3s |
+| 11 | 4.6s | 0.26s | 13.6s |
+| 16 | 4.0s | 0.29s | 23.9s |
+| 22 | 4.2s | 0.34s | 32.0s |
+
+Almost all time is spent in the APFS kernel answering metadata calls; `hog`'s own code uses ~0.16s of CPU. Moderate oversubscription keeps more metadata requests in flight without excessive VFS lock contention, so `hog` defaults to `2×` cores (clamped to 12–22).
+
+**Accuracy against `du -sk`**
+
+| Folder | `du` | `hog` |
+|---|---:|---:|
+| small Rust project | 54 MB | 53.9M |
+| ~10k files | 1267 MB | 1.2G |
+| ~142k files | 15665 MB | 15.3G |
+| 1.13M files | 129791 MB | 127G |
+
+(`hog` prints sizes in binary units: 15665 MB = 15.3G.)
 
 ## Install
 
