@@ -20,6 +20,7 @@ use std::time::Instant;
 mod checks;
 mod history;
 mod json;
+mod mem;
 mod rules;
 mod scan;
 mod vault;
@@ -173,6 +174,18 @@ enum Cmd {
         /// Cross into other mounted filesystems
         #[arg(short = 'x', long)]
         cross_mounts: bool,
+    },
+    /// Inspect top memory-consuming processes (true footprint + compressed/swap) and memory bloat hints
+    Mem {
+        /// Number of top processes (or grouped apps) to show
+        #[arg(short = 'n', long, default_value_t = 15)]
+        top: usize,
+        /// Hide entries smaller than this (e.g. 100M, 500M)
+        #[arg(short, long, default_value = "100M", value_parser = parse_size)]
+        min: u64,
+        /// Group processes by application name
+        #[arg(short, long)]
+        group: bool,
     },
     /// Quarantine/backup questionable files to a vault (e.g. Google Drive) with auto-expiry
     Vault {
@@ -711,6 +724,7 @@ fn run_status(min: u64, as_json: bool) {
     let vault_bytes: u64 = vstate.items.iter().map(|i| i.size).sum();
     let vault_expired: Vec<&vault::VaultItem> = vstate.items.iter().filter(|i| i.is_expired(now_ts)).collect();
     let vault_expired_bytes: u64 = vault_expired.iter().map(|i| i.size).sum();
+    let (swap_total, swap_used, _) = mem::read_swap();
     let elapsed = t.elapsed().as_secs_f64();
 
     if as_json {
@@ -727,6 +741,9 @@ fn run_status(min: u64, as_json: bool) {
         println!("{}", Val::obj(vec![
             ("elapsed_secs", Val::Num((elapsed * 1000.0).round() / 1000.0)),
             ("disk", disk_val),
+            ("swap_total_bytes", Val::UInt(swap_total)),
+            ("swap_used_bytes", Val::UInt(swap_used)),
+            ("swap_used_human", Val::Str(human(swap_used))),
             ("rules_count", Val::UInt(all_rules.len() as u64)),
             ("learned_hotspots", Val::UInt(learned_spots as u64)),
             ("known_bloat_bytes", Val::UInt(bloat_total)),
@@ -751,6 +768,9 @@ fn run_status(min: u64, as_json: bool) {
     if let Some((tot, avail)) = disk {
         let pct = if tot > 0 { (tot - avail) as f64 / tot as f64 * 100.0 } else { 0.0 };
         println!("  Disk:            {} available of {} ({:.1}% used)", human(avail), human(tot), pct);
+    }
+    if swap_total > 0 {
+        println!("  Swap:            {} used of {} (run `hog mem` for top memory processes)", human(swap_used), human(swap_total));
     }
     println!("  Known bloat:     {} ({} safe to clean, {} ready via rules)", human(bloat_total), human(safe_reclaimable), human(ready_by_rules));
     println!("  Rules:           {} configured ({} checks need decision)", all_rules.len(), needs_decision);
@@ -1264,6 +1284,135 @@ fn run_clean(paths: &[PathBuf], hot: bool, use_checks: bool, apply: bool, use_tr
     } else {
         println!("\nDry-run: would reclaim {} across {} items. Re-run with `--apply` to execute.",
             human(total_reclaimed), actions.len());
+    }
+}
+
+fn run_mem(top: usize, min: u64, group: bool, as_json: bool) {
+    let t = Instant::now();
+    let (sys, procs, hints) = mem::snapshot(top.max(25));
+    let elapsed = t.elapsed().as_secs_f64();
+
+    if group {
+        let mut by_app: HashMap<String, (usize, u64, u64)> = HashMap::new();
+        for p in &procs {
+            let e = by_app.entry(p.name.clone()).or_insert((0, 0, 0));
+            e.0 += 1;
+            e.1 = e.1.saturating_add(p.mem_bytes);
+            e.2 = e.2.saturating_add(p.cmprs_bytes);
+        }
+        let mut grouped: Vec<(String, usize, u64, u64)> = by_app
+            .into_iter()
+            .filter(|(_, (_, m, _))| *m >= min)
+            .map(|(n, (c, m, cm))| (n, c, m, cm))
+            .collect();
+        grouped.sort_by(|a, b| b.2.cmp(&a.2));
+        grouped.truncate(top);
+
+        if as_json {
+            let items: Vec<Val> = grouped.iter().map(|(name, cnt, m, cm)| {
+                Val::obj(vec![
+                    ("name", Val::Str(name.clone())),
+                    ("count", Val::UInt(*cnt as u64)),
+                    ("mem_bytes", Val::UInt(*m)),
+                    ("mem_human", Val::Str(human(*m))),
+                    ("compressed_bytes", Val::UInt(*cm)),
+                ])
+            }).collect();
+            let hints_j: Vec<Val> = hints.iter().map(|h| Val::obj(vec![
+                ("kind", Val::Str(h.kind.clone())),
+                ("summary", Val::Str(h.summary.clone())),
+                ("cmd", h.cmd.clone().map(Val::Str).unwrap_or(Val::Null)),
+            ])).collect();
+            println!("{}", Val::obj(vec![
+                ("elapsed_secs", Val::Num((elapsed * 1000.0).round() / 1000.0)),
+                ("phys_used_bytes", Val::UInt(sys.phys_used)),
+                ("compressed_bytes", Val::UInt(sys.compressed)),
+                ("swap_used_bytes", Val::UInt(sys.swap_used)),
+                ("swap_total_bytes", Val::UInt(sys.swap_total)),
+                ("load_1m", Val::Num(sys.load_1m)),
+                ("procs_total", Val::UInt(sys.procs_total)),
+                ("procs_running", Val::UInt(sys.procs_running)),
+                ("groups", Val::Arr(items)),
+                ("hints", Val::Arr(hints_j)),
+            ]).to_json_pretty());
+            return;
+        }
+
+        println!("\nMemory overview ({:.2}s): {} used ({} wired, {} compressed) | swap: {} / {} | load: {:.1} ({} procs, {} running)",
+            elapsed, human(sys.phys_used), human(sys.wired), human(sys.compressed),
+            human(sys.swap_used), human(sys.swap_total), sys.load_1m, sys.procs_total, sys.procs_running);
+        println!("{:>7} {:>8} {:>6}  {}", "mem", "cmprs", "count", "application");
+        for (name, cnt, m, cm) in &grouped {
+            println!("{:>7} {:>8} {:>5}x  {}", human(*m), human(*cm), cnt, name);
+        }
+        if !hints.is_empty() {
+            println!("\nHints:");
+            for h in &hints {
+                if let Some(c) = &h.cmd {
+                    println!("  [{}] {}  (cmd: `{}`)", h.kind, h.summary, c);
+                } else {
+                    println!("  [{}] {}", h.kind, h.summary);
+                }
+            }
+        }
+        return;
+    }
+
+    let shown: Vec<&mem::ProcMem> = procs.iter().filter(|p| p.mem_bytes >= min).take(top).collect();
+    if as_json {
+        let items: Vec<Val> = shown.iter().map(|p| {
+            Val::obj(vec![
+                ("pid", Val::UInt(p.pid as u64)),
+                ("name", Val::Str(p.name.clone())),
+                ("mem_bytes", Val::UInt(p.mem_bytes)),
+                ("mem_human", Val::Str(human(p.mem_bytes))),
+                ("compressed_bytes", Val::UInt(p.cmprs_bytes)),
+                ("compressed_human", Val::Str(human(p.cmprs_bytes))),
+                ("elapsed", Val::Str(p.elapsed.clone())),
+                ("command", Val::Str(p.command.clone())),
+            ])
+        }).collect();
+        let hints_j: Vec<Val> = hints.iter().map(|h| Val::obj(vec![
+            ("kind", Val::Str(h.kind.clone())),
+            ("summary", Val::Str(h.summary.clone())),
+            ("cmd", h.cmd.clone().map(Val::Str).unwrap_or(Val::Null)),
+        ])).collect();
+        println!("{}", Val::obj(vec![
+            ("elapsed_secs", Val::Num((elapsed * 1000.0).round() / 1000.0)),
+            ("phys_used_bytes", Val::UInt(sys.phys_used)),
+            ("phys_used_human", Val::Str(human(sys.phys_used))),
+            ("wired_bytes", Val::UInt(sys.wired)),
+            ("compressed_bytes", Val::UInt(sys.compressed)),
+            ("swap_used_bytes", Val::UInt(sys.swap_used)),
+            ("swap_used_human", Val::Str(human(sys.swap_used))),
+            ("swap_total_bytes", Val::UInt(sys.swap_total)),
+            ("load_1m", Val::Num(sys.load_1m)),
+            ("procs_total", Val::UInt(sys.procs_total)),
+            ("procs_running", Val::UInt(sys.procs_running)),
+            ("processes", Val::Arr(items)),
+            ("hints", Val::Arr(hints_j)),
+        ]).to_json_pretty());
+        return;
+    }
+
+    println!("\nMemory overview ({:.2}s): {} used ({} wired, {} compressed) | swap: {} / {} | load: {:.1} ({} procs, {} running)",
+        elapsed, human(sys.phys_used), human(sys.wired), human(sys.compressed),
+        human(sys.swap_used), human(sys.swap_total), sys.load_1m, sys.procs_total, sys.procs_running);
+    println!("{:>7} {:>7} {:>8} {:>11}  {:<16} {}", "pid", "mem", "cmprs", "uptime", "name", "command");
+    for p in &shown {
+        let cmd_short = if p.command.len() > 72 { format!("{}...", &p.command[..69]) } else { p.command.clone() };
+        println!("{:>7} {:>7} {:>8} {:>11}  {:<16} {}",
+            p.pid, human(p.mem_bytes), human(p.cmprs_bytes), p.elapsed, p.name, cmd_short);
+    }
+    if !hints.is_empty() {
+        println!("\nHints:");
+        for h in &hints {
+            if let Some(c) = &h.cmd {
+                println!("  [{}] {}  (cmd: `{}`)", h.kind, h.summary, c);
+            } else {
+                println!("  [{}] {}", h.kind, h.summary);
+            }
+        }
     }
 }
 
@@ -1788,6 +1937,7 @@ fn main() {
         Some(Cmd::Clean { paths, hot, checks, apply, trash, id, min, top, cross_mounts }) => {
             run_clean(&paths, hot, checks, apply, trash, id.as_deref(), min, top, cross_mounts, cli.json);
         }
+        Some(Cmd::Mem { top, min, group }) => run_mem(top, min, group, cli.json),
         Some(Cmd::Vault { action }) => run_vault(action, cli.json),
         None => run_scan(&cli.scan, cli.json),
     }

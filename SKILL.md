@@ -9,10 +9,12 @@ description: Use the `hog` CLI to inspect disk usage, detect common macOS/dev bl
 
 ## 1. Triage in One Call
 
-Start with `hog status --json` to get volume free space, known bloat totals, rule counts, and APFS local snapshot count:
+Start with `hog status --json` to get volume free space, swap usage, known bloat totals, rule counts, vault stats, and APFS local snapshot count. If swap is high or the user reports slowness/memory pressure, run `hog mem --json`:
 
 ```bash
 hog status --json
+hog mem --json
+hog mem --group --json
 ```
 
 ## 2. Inspect Bloat & Evaluate Rules

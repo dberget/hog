@@ -77,8 +77,12 @@ Requires Rust (edition 2024). Zero runtime dependencies; produces a ~1 MB native
 ## Quick Start
 
 ```bash
-# One-shot disk space, bloat, and rules overview
+# One-shot disk space, swap, bloat, and rules overview
 hog status
+
+# Top memory hogs by true footprint (including compressed RAM & swap!) + hints
+hog mem
+hog mem --group --json
 
 # Scan a directory (saves a snapshot so future runs show deltas)
 hog ~/github
@@ -213,6 +217,16 @@ hog vault restore <id>
 # Purge backups that sat untouched past their 7-day TTL
 hog vault expire          # dry-run
 hog vault expire --apply  # permanently delete expired backups
+```
+
+## Process Memory (`hog mem`)
+
+Standard `ps` RSS hides swapped and compressed memory—so a process eating 35 GB of swap can look like 100 MB in `ps`. `hog mem` reports **true memory footprint** (physical + compressed + swap) along with swap pressure, load average, and smart hints (booted iOS Simulators, runaway processes > 4 GB, and stale multi-day dev servers like `next-server` / Gradle daemons):
+
+```bash
+hog mem              # top processes by true footprint
+hog mem --group      # aggregate by application name
+hog mem --json       # machine-readable output for agents
 ```
 
 ## Built-in Checks (`hog check`)
