@@ -183,6 +183,8 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum VaultCmd {
+    /// Discover mounted cloud storage (Google Drive, iCloud, Dropbox, OneDrive) and external drives
+    Discover,
     /// Configure vault backup directory (e.g. Google Drive folder) and default TTL in days
     Config {
         /// Backup folder path (omit to display current config)
@@ -1267,6 +1269,32 @@ fn run_clean(paths: &[PathBuf], hot: bool, use_checks: bool, apply: bool, use_tr
 
 fn run_vault(cmd: VaultCmd, as_json: bool) {
     match cmd {
+        VaultCmd::Discover => {
+            let dests = vault::discover_destinations();
+            if as_json {
+                let items: Vec<Val> = dests.iter().map(|d| {
+                    Val::obj(vec![
+                        ("kind", Val::Str(d.kind.clone())),
+                        ("label", Val::Str(d.label.clone())),
+                        ("suggested_path", Val::Str(d.suggested_path.clone())),
+                        ("available_bytes", d.available_bytes.map(Val::UInt).unwrap_or(Val::Null)),
+                        ("available_human", d.available_bytes.map(|b| Val::Str(human(b))).unwrap_or(Val::Null)),
+                        ("setup_cmd", Val::Str(format!("hog vault config --path '{}' --ttl 7", d.suggested_path))),
+                    ])
+                }).collect();
+                println!("{}", Val::obj(vec![("destinations", Val::Arr(items))]).to_json_pretty());
+            } else if dests.is_empty() {
+                println!("No cloud mounts or external drives detected. Configure any folder with:");
+                println!("  hog vault config --path /path/to/backup-dir --ttl 7");
+            } else {
+                println!("{:<16} {:>8}  {:<28} {}", "kind", "avail", "label", "suggested_path");
+                for d in &dests {
+                    let av = d.available_bytes.map(human).unwrap_or_else(|| "-".into());
+                    println!("{:<16} {:>8}  {:<28} {}", d.kind, av, d.label, d.suggested_path);
+                }
+                println!("\nConfigure with: `hog vault config --path '<suggested_path>' --ttl 7`");
+            }
+        }
         VaultCmd::Config { path, ttl } => {
             if let Some(p) = path {
                 match vault::configure(&p, ttl) {

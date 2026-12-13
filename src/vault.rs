@@ -8,8 +8,109 @@
 use crate::history;
 use crate::json::{self, Val};
 use crate::rules::{self, Action, Rule};
+use crate::scan;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct VaultCandidate {
+    pub kind: String,
+    pub label: String,
+    pub suggested_path: String,
+    pub available_bytes: Option<u64>,
+}
+
+/// Discovers mounted cloud storage (Google Drive, iCloud Drive, Dropbox, OneDrive)
+/// and external drives (`/Volumes/*`) so an agent can set up `hog vault` with one call.
+pub fn discover_destinations() -> Vec<VaultCandidate> {
+    let mut out = Vec::new();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+
+    if let Some(ref h) = home {
+        // 1. macOS CloudStorage mounts (Google Drive, OneDrive, Dropbox, Box, etc.)
+        let cloud_dir = h.join("Library/CloudStorage");
+        if let Ok(rd) = fs::read_dir(&cloud_dir) {
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            entries.sort();
+            for p in entries {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let (kind, suggested) = if name.starts_with("GoogleDrive") {
+                    let my_drive = p.join("My Drive");
+                    let base = if my_drive.is_dir() { my_drive } else { p.clone() };
+                    ("google-drive", base.join("hog-vault"))
+                } else if name.starts_with("OneDrive") {
+                    ("onedrive", p.join("hog-vault"))
+                } else if name.starts_with("Dropbox") {
+                    ("dropbox", p.join("hog-vault"))
+                } else if name.starts_with("Box") {
+                    ("box", p.join("hog-vault"))
+                } else {
+                    ("cloud", p.join("hog-vault"))
+                };
+                let avail = scan::disk_space(&p).map(|(_, a)| a);
+                out.push(VaultCandidate {
+                    kind: kind.into(),
+                    label: name.to_string(),
+                    suggested_path: suggested.display().to_string(),
+                    available_bytes: avail,
+                });
+            }
+        }
+
+        // 2. iCloud Drive
+        let icloud = h.join("Library/Mobile Documents/com~apple~CloudDocs");
+        if icloud.is_dir() {
+            let avail = scan::disk_space(&icloud).map(|(_, a)| a);
+            out.push(VaultCandidate {
+                kind: "icloud".into(),
+                label: "iCloud Drive".into(),
+                suggested_path: icloud.join("hog-vault").display().to_string(),
+                available_bytes: avail,
+            });
+        }
+
+        // 3. Classic ~/Dropbox
+        let dropbox = h.join("Dropbox");
+        if dropbox.is_dir() {
+            let avail = scan::disk_space(&dropbox).map(|(_, a)| a);
+            out.push(VaultCandidate {
+                kind: "dropbox".into(),
+                label: "Dropbox".into(),
+                suggested_path: dropbox.join("hog-vault").display().to_string(),
+                available_bytes: avail,
+            });
+        }
+    }
+
+    // 4. External drives / mounted volumes on macOS (/Volumes/*)
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(rd) = fs::read_dir("/Volumes") {
+            let mut vols: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            vols.sort();
+            for v in vols {
+                // Skip symlinks (e.g. Macintosh HD -> /)
+                if fs::symlink_metadata(&v).map(|m| m.file_type().is_symlink()).unwrap_or(true) {
+                    continue;
+                }
+                if !v.is_dir() { continue; }
+                let name = v.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.is_empty() || name.starts_with('.') || name == "Recovery" || name == "Preboot" {
+                    continue;
+                }
+                let avail = scan::disk_space(&v).map(|(_, a)| a);
+                out.push(VaultCandidate {
+                    kind: "external-drive".into(),
+                    label: name.to_string(),
+                    suggested_path: v.join("hog-vault").display().to_string(),
+                    available_bytes: avail,
+                });
+            }
+        }
+    }
+
+    out
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultItem {
