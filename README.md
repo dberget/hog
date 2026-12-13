@@ -127,12 +127,12 @@ This repo ships a ready-to-use [`SKILL.md`](SKILL.md) for AI coding agents (Clau
    `hog plan --json` groups findings into `ready_to_clean`, `needs_decision`, `below_threshold`, and `protected`. Each `needs_decision` item includes a `suggested_rule_cmd`.
 3. **Ask the user once, then persist their preference**:
    ```bash
-   # User says: "Never touch my raw GIS datasets in ned-maps-hunt"
+   # User says: "Never touch my raw datasets in my-project"
    hog rule set \
-     --scope ~/github/ned-maps-hunt \
-     --pattern web/out/hunt/raw \
+     --scope ~/code/my-project \
+     --pattern data/raw \
      --action keep \
-     --note "User keeps raw GIS datasets" \
+     --note "User keeps raw datasets" \
      --source agent --json
 
    # User says: "Always clean Rust target folders over 1G if untouched for 7 days"
@@ -197,7 +197,7 @@ hog vault discover
 hog vault config --path "~/Library/CloudStorage/GoogleDrive-you@gmail.com/My Drive/hog-vault" --ttl 7
 
 # Offload a questionable folder manually (cross-volume copy-verify-delete)
-hog vault put ~/github/my-project/old-exports --note "Old GIS export"
+hog vault put ~/code/my-project/old-exports --note "Old build exports"
 
 # Or offload automatically via a `vault` rule
 hog rule set --scope ~/github/my-project --pattern 'old-exports' --action vault --max-age 14

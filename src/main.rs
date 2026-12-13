@@ -251,7 +251,7 @@ enum RuleCmd {
         /// Only trigger clean/run when untouched for at least this many days
         #[arg(long)]
         max_age: Option<u64>,
-        /// Reason or user preference (e.g. "User wants to keep raw GIS datasets")
+        /// Reason or user preference (e.g. "User wants to keep raw datasets")
         #[arg(long, default_value = "")]
         note: String,
         /// Optional explicit rule ID (auto-generated from scope+pattern if omitted)
