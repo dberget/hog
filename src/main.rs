@@ -117,11 +117,14 @@ enum Cmd {
     },
     /// Evaluate folders or hotspots against rules and show what can be cleaned vs needs user input
     Plan {
-        /// Folders to scan (omit with --hot to check learned hotspots)
+        /// Folders to scan (omit with --hot or --checks)
         paths: Vec<PathBuf>,
         /// Evaluate learned hotspots instead of doing a full scan
         #[arg(long)]
         hot: bool,
+        /// Evaluate built-in bloat checks (Chrome, Xcode, Electron, caches, etc.)
+        #[arg(long)]
+        checks: bool,
         /// Minimum size to consider (e.g. 100M, 500M)
         #[arg(short, long, default_value = "100M", value_parser = parse_size)]
         min: u64,
@@ -134,11 +137,14 @@ enum Cmd {
     },
     /// Clean folders matched by `clean` or `run` rules (dry-run unless --apply is passed)
     Clean {
-        /// Folders to scan (omit with --hot to check learned hotspots)
+        /// Folders to scan (omit with --hot or --checks)
         paths: Vec<PathBuf>,
         /// Evaluate learned hotspots instead of doing a full scan
         #[arg(long)]
         hot: bool,
+        /// Evaluate built-in bloat checks (Chrome, Xcode, Electron, caches, etc.)
+        #[arg(long)]
+        checks: bool,
         /// Actually delete / run commands (default is dry-run)
         #[arg(long)]
         apply: bool,
@@ -706,13 +712,52 @@ struct Candidate {
     clean_count: usize,
 }
 
-fn collect_candidates(paths: &[PathBuf], hot: bool, min: u64, top: usize, cross: bool) -> (Vec<Candidate>, Vec<Rule>) {
-    if hot || paths.is_empty() && !Path::new(".").exists() {
+/// Drop any candidate whose ancestor directory is already in the list
+/// (prevents deleting `.next` and then trying to delete `.next/dev/...`).
+fn dedup_nested_candidates(cands: &mut Vec<Candidate>) {
+    cands.sort_by(|a, b| a.path.len().cmp(&b.path.len()).then_with(|| a.path.cmp(&b.path)));
+    let mut kept: Vec<Candidate> = Vec::with_capacity(cands.len());
+    for c in cands.drain(..) {
+        let is_child = kept.iter().any(|p| {
+            let pre = p.path.trim_end_matches('/');
+            c.path.starts_with(pre) && c.path.as_bytes().get(pre.len()) == Some(&b'/')
+        });
+        if !is_child {
+            kept.push(c);
+        }
+    }
+    kept.sort_by(|a, b| b.size.cmp(&a.size));
+    *cands = kept;
+}
+
+fn collect_candidates(paths: &[PathBuf], hot: bool, use_checks: bool, min: u64, top: usize, cross: bool) -> (Vec<Candidate>, Vec<Rule>) {
+    if use_checks {
+        let all_rules = rules::load_global();
+        let clean_stats = history::load_clean_stats();
+        let discovered = checks::discover_all();
+        let mut cands: Vec<Candidate> = discovered.into_par_iter().filter_map(|rc| {
+            let sz = measure_path(&rc.path, cross, false)?;
+            if sz < min { return None; }
+            let ps = rc.path.display().to_string();
+            let cc = clean_stats.get(&ps).map(|x| x.count).unwrap_or(0);
+            Some(Candidate {
+                age_days: history::age_days(&ps),
+                path: ps,
+                size: sz,
+                kind: Some(rc.def.id.to_string()),
+                clean_count: cc,
+            })
+        }).collect();
+        dedup_nested_candidates(&mut cands);
+        return (cands, all_rules);
+    }
+
+    if hot || (paths.is_empty() && !Path::new(".").exists()) {
         let base_rules = rules::load_global();
         let spots = history::hotspots(top.max(25), min, &base_rules);
         let spot_paths: Vec<PathBuf> = spots.iter().map(|s| PathBuf::from(&s.path)).collect();
         let all_rules = rules::load_for_paths(&spot_paths);
-        let cands: Vec<Candidate> = spots.par_iter().filter_map(|s| {
+        let mut cands: Vec<Candidate> = spots.par_iter().filter_map(|s| {
             let sz = measure_path(Path::new(&s.path), cross, false)?;
             if sz < min && s.seen > 0 { return None; }
             let age = history::age_days(&s.path);
@@ -724,6 +769,7 @@ fn collect_candidates(paths: &[PathBuf], hot: bool, min: u64, top: usize, cross:
                 clean_count: s.clean_count,
             })
         }).collect();
+        dedup_nested_candidates(&mut cands);
         return (cands, all_rules);
     }
 
@@ -773,7 +819,7 @@ fn collect_candidates(paths: &[PathBuf], hot: bool, min: u64, top: usize, cross:
             }
         }
     }
-    cands.sort_by(|a, b| b.size.cmp(&a.size));
+    dedup_nested_candidates(&mut cands);
     (cands, all_rules)
 }
 
@@ -796,8 +842,8 @@ fn candidate_to_json(c: &Candidate, ev: &rules::EvalResult<'_>) -> Val {
     ])
 }
 
-fn run_plan(paths: &[PathBuf], hot: bool, min: u64, top: usize, cross: bool, as_json: bool) {
-    let (cands, all_rules) = collect_candidates(paths, hot, min, top, cross);
+fn run_plan(paths: &[PathBuf], hot: bool, use_checks: bool, min: u64, top: usize, cross: bool, as_json: bool) {
+    let (cands, all_rules) = collect_candidates(paths, hot, use_checks, min, top, cross);
     let mut ready = Vec::new();
     let mut ask = Vec::new();
     let mut below = Vec::new();
@@ -857,8 +903,8 @@ fn run_plan(paths: &[PathBuf], hot: bool, min: u64, top: usize, cross: bool, as_
     }
 }
 
-fn run_clean(paths: &[PathBuf], hot: bool, apply: bool, only_id: Option<&str>, min: u64, top: usize, cross: bool, as_json: bool) {
-    let (cands, all_rules) = collect_candidates(paths, hot, min, top, cross);
+fn run_clean(paths: &[PathBuf], hot: bool, use_checks: bool, apply: bool, only_id: Option<&str>, min: u64, top: usize, cross: bool, as_json: bool) {
+    let (cands, all_rules) = collect_candidates(paths, hot, use_checks, min, top, cross);
     let mut actions = Vec::new();
     let mut total_reclaimed = 0u64;
 
@@ -974,6 +1020,7 @@ fn run_rule(cmd: RuleCmd, as_json: bool) {
                 std::process::exit(2);
             }
             let norm_scope = rules::normalize_scope(&scope);
+            let explicit_id = id.is_some();
             let rule_id = id.unwrap_or_else(|| rules::generate_id(&norm_scope, &pattern));
             let target_file = if project {
                 if norm_scope == "*" {
@@ -996,7 +1043,7 @@ fn run_rule(cmd: RuleCmd, as_json: bool) {
                 source,
                 updated_at: history::now(),
             };
-            match rules::upsert(&target_file, rule) {
+            match rules::upsert(&target_file, rule, explicit_id) {
                 Ok(saved) => {
                     if as_json {
                         println!("{}", Val::obj(vec![
@@ -1245,12 +1292,29 @@ fn main() {
             run_check(min, category.as_deref(), no_save, cli.json);
         }
         Some(Cmd::Rule { action }) => run_rule(action, cli.json),
-        Some(Cmd::Plan { paths, hot, min, top, cross_mounts }) => {
-            run_plan(&paths, hot, min, top, cross_mounts, cli.json);
+        Some(Cmd::Plan { paths, hot, checks, min, top, cross_mounts }) => {
+            run_plan(&paths, hot, checks, min, top, cross_mounts, cli.json);
         }
-        Some(Cmd::Clean { paths, hot, apply, id, min, top, cross_mounts }) => {
-            run_clean(&paths, hot, apply, id.as_deref(), min, top, cross_mounts, cli.json);
+        Some(Cmd::Clean { paths, hot, checks, apply, id, min, top, cross_mounts }) => {
+            run_clean(&paths, hot, checks, apply, id.as_deref(), min, top, cross_mounts, cli.json);
         }
         None => run_scan(&cli.scan, cli.json),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_nested_drops_children() {
+        let mut cands = vec![
+            Candidate { path: "/a/.next/dev/cache".into(), size: 100, age_days: None, kind: None, clean_count: 0 },
+            Candidate { path: "/a/.next".into(), size: 500, age_days: None, kind: None, clean_count: 0 },
+            Candidate { path: "/a/.next-other".into(), size: 200, age_days: None, kind: None, clean_count: 0 },
+        ];
+        dedup_nested_candidates(&mut cands);
+        let paths: Vec<&str> = cands.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, vec!["/a/.next", "/a/.next-other"]);
     }
 }

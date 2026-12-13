@@ -69,6 +69,14 @@ pub const CHECKS: &[CheckDef] = &[
         clean_cmd: None,
     },
     CheckDef {
+        id: "google-updater-crx",
+        category: "browser",
+        rel_path: "Library/Application Support/Google/GoogleUpdater/crx_cache",
+        safety: "safe",
+        why: "GoogleUpdater cached Chrome/component update archives — safe to delete",
+        clean_cmd: None,
+    },
+    CheckDef {
         id: "chrome-indexeddb",
         category: "browser",
         rel_path: "Library/Application Support/Google/Chrome/*/IndexedDB",

@@ -144,13 +144,22 @@ pub fn generate_id(scope: &str, pattern: &str) -> String {
     let scope_part = if scope == "*" {
         "global".to_string()
     } else {
-        Path::new(scope)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("root")
-            .to_string()
+        let comps: Vec<&str> = Path::new(scope)
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .filter(|s| *s != "/")
+            .collect();
+        if (pattern == "*" || pattern == ".") && comps.len() >= 2 {
+            format!("{}-{}", comps[comps.len() - 2], comps[comps.len() - 1])
+        } else {
+            comps.last().copied().unwrap_or("root").to_string()
+        }
     };
-    let raw = format!("{scope_part}--{pattern}");
+    let raw = if pattern == "*" || pattern == "." {
+        scope_part
+    } else {
+        format!("{scope_part}--{pattern}")
+    };
     let mut slug = String::with_capacity(raw.len());
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
@@ -161,6 +170,12 @@ pub fn generate_id(scope: &str, pattern: &str) -> String {
     }
     while slug.contains("---") { slug = slug.replace("---", "--"); }
     slug.trim_matches('-').to_string()
+}
+
+fn short_hash(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
+    format!("{:04x}", h & 0xffff)
 }
 
 pub fn global_rules_path() -> PathBuf {
@@ -217,12 +232,19 @@ pub fn load_for_paths(paths: &[PathBuf]) -> Vec<Rule> {
     rules
 }
 
-/// Upsert a rule by `id` (or by matching `(scope, pattern)`). Returns the saved rule.
-pub fn upsert(path: &Path, rule: Rule) -> std::io::Result<Rule> {
+/// Upsert a rule by `(scope, pattern)` or explicit `id`. If an auto-generated
+/// ID collides with a *different* `(scope, pattern)`, disambiguate with a short
+/// hash suffix instead of silently overwriting the other rule.
+pub fn upsert(path: &Path, mut rule: Rule, explicit_id: bool) -> std::io::Result<Rule> {
     let mut rules = load_file(path, None);
-    if let Some(existing) = rules.iter_mut().find(|r| r.id == rule.id || (r.scope == rule.scope && r.pattern == rule.pattern)) {
+    if let Some(existing) = rules.iter_mut().find(|r| {
+        (r.scope == rule.scope && r.pattern == rule.pattern) || (explicit_id && r.id == rule.id)
+    }) {
         *existing = rule.clone();
     } else {
+        if rules.iter().any(|r| r.id == rule.id) {
+            rule.id = format!("{}-{}", rule.id, short_hash(&format!("{}\0{}", rule.scope, rule.pattern)));
+        }
         rules.push(rule.clone());
     }
     save_file(path, &rules)?;
@@ -455,5 +477,19 @@ mod tests {
         assert_eq!(evaluate(&rules, "/a/target", 500 << 20, Some(10)).decision, Decision::BelowThreshold);
         assert_eq!(evaluate(&rules, "/a/target", 2 << 30, Some(3)).decision, Decision::BelowThreshold);
         assert_eq!(evaluate(&rules, "/a/target", 2 << 30, Some(10)).decision, Decision::ReadyToClean);
+    }
+
+    #[test]
+    fn upsert_disambiguates_same_leaf_different_scope() {
+        let tmp = std::env::temp_dir().join(format!("hog-rules-test-{}.json", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let r1 = mk(&generate_id("/a/Chrome/Service Worker/CacheStorage", "*"), "/a/Chrome/Service Worker/CacheStorage", "*", Action::Clean);
+        let r2 = mk(&generate_id("/a/Slack/Service Worker/CacheStorage", "*"), "/a/Slack/Service Worker/CacheStorage", "*", Action::Clean);
+        let s1 = upsert(&tmp, r1, false).unwrap();
+        let s2 = upsert(&tmp, r2, false).unwrap();
+        assert_ne!(s1.id, s2.id);
+        let loaded = load_file(&tmp, None);
+        assert_eq!(loaded.len(), 2);
+        let _ = fs::remove_file(&tmp);
     }
 }

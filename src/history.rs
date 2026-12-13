@@ -201,16 +201,20 @@ pub fn hotspots(limit: usize, min: u64, active_rules: &[Rule]) -> Vec<Spot> {
         }
     }
     // Also seed concrete rule targets (clean/run/ask) that exist on disk.
+    let mut rule_targets: HashSet<String> = HashSet::new();
     for r in active_rules {
         if matches!(r.action, Action::Clean | Action::Run | Action::Ask) {
             if let Some(p) = r.concrete_path() {
-                if Path::new(&p).exists() && !spots.contains_key(&p) {
-                    let st = clean_stats.get(&p);
-                    spots.insert(p.clone(), Spot {
-                        path: p, first_ts: now(), first: 0, last_ts: now(), last: 0, peak: 0, seen: 0,
-                        clean_count: st.map(|x| x.count).unwrap_or(0),
-                        reclaimed_total: st.map(|x| x.reclaimed_total).unwrap_or(0),
-                    });
+                if Path::new(&p).exists() {
+                    rule_targets.insert(p.clone());
+                    if !spots.contains_key(&p) {
+                        let st = clean_stats.get(&p);
+                        spots.insert(p.clone(), Spot {
+                            path: p, first_ts: now(), first: 0, last_ts: now(), last: 0, peak: 0, seen: 0,
+                            clean_count: st.map(|x| x.count).unwrap_or(0),
+                            reclaimed_total: st.map(|x| x.reclaimed_total).unwrap_or(0),
+                        });
+                    }
                 }
             }
         }
@@ -232,17 +236,22 @@ pub fn hotspots(limit: usize, min: u64, active_rules: &[Rule]) -> Vec<Spot> {
             s.last >= min
                 || s.growth() >= (min / 2) as i64
                 || s.clean_count > 0
-                || s.seen == 0 // seeded concrete rule target
+                || rule_targets.contains(&s.path)
         })
         .collect();
     // Drop a folder when a subfolder holds >= 70% of it (the subfolder is the real spot).
     let sizes: Vec<(String, u64)> = cand.iter().map(|s| (s.path.clone(), s.last)).collect();
     cand.retain(|s| {
-        if s.seen == 0 { return true; } // keep explicitly seeded rule targets
+        if rule_targets.contains(&s.path) { return true; }
         let pre = format!("{}/", s.path.trim_end_matches('/'));
         !sizes.iter().any(|(p, sz)| p.starts_with(&pre) && *sz as f64 >= 0.7 * s.last as f64)
     });
-    cand.sort_by(|a, b| score(b).total_cmp(&score(a)));
-    cand.truncate(limit);
-    cand
+    // Never truncate concrete rule targets behind the top-N learned hotspots.
+    let (mut pinned, mut learned): (Vec<Spot>, Vec<Spot>) =
+        cand.into_iter().partition(|s| rule_targets.contains(&s.path));
+    learned.sort_by(|a, b| score(b).total_cmp(&score(a)));
+    learned.truncate(limit);
+    pinned.sort_by(|a, b| score(b).total_cmp(&score(a)));
+    pinned.extend(learned);
+    pinned
 }

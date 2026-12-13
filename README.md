@@ -86,14 +86,17 @@ hog check
 # Re-measure only learned hotspots & rule targets
 hog hot
 
-# Evaluate folders against your rules (shows ready_to_clean vs needs_decision)
+# Evaluate folders, hotspots, or built-in bloat checks against your rules
 hog plan ~/github
+hog plan --checks
 
 # Dry-run cleanup (safe by default)
 hog clean ~/github
+hog clean --checks
 
 # Execute approved `clean` and `run` rules
 hog clean ~/github --apply
+hog clean --checks --apply
 ```
 
 Add `--json` to any command for machine-readable output.
@@ -172,7 +175,7 @@ hog rule rm global--target
 
 Filter with `--category <browser|electron|xcode|packages|containers|ai|system>` and `--min <size>` (default `50M`):
 
-- **Browsers**: Chrome `Service Worker/CacheStorage` bug, Chrome `Caches`, `OptGuideOnDeviceModel`, `OptimizationGuidePredictionModels`, `Crashpad`, `ComponentCrxCache`, `IndexedDB`, plus Arc and Brave Service Worker caches.
+- **Browsers**: Chrome `Service Worker/CacheStorage` bug, Chrome `Caches`, `OptGuideOnDeviceModel`, `OptimizationGuidePredictionModels`, `Crashpad`, `ComponentCrxCache`, `GoogleUpdater/crx_cache`, `IndexedDB`, plus Arc and Brave Service Worker caches.
 - **Electron**: Slack `Service Worker/CacheStorage` & `Cache`, Discord `Cache`, VS Code & Cursor `CachedData`.
 - **Xcode**: `DerivedData`, `iOS DeviceSupport`, `Archives`, `CoreSimulator/Devices` & `Caches`.
 - **Packages**: Homebrew, pnpm, npm, bun, Cargo (`registry/cache` & `registry/src`), uv, pip, Gradle, Go mod cache.
