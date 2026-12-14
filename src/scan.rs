@@ -21,6 +21,12 @@ pub struct Entry<'a> {
     pub mtime: u64,
     /// Number of entries inside a directory (excluding . and ..), when known.
     pub dir_entries: Option<u32>,
+    /// Identifies the data this file shares with its full clones (APFS
+    /// `clonefile`, `cp -c`). Only meaningful when `clone_refs > 1`.
+    pub clone_id: u64,
+    /// How many files share all of this file's blocks, this one included.
+    /// 1 when the file is not a full clone or the volume doesn't track clones.
+    pub clone_refs: u32,
 }
 
 /// Returns `(total_bytes, available_bytes)` for the filesystem containing `path`.
@@ -50,6 +56,7 @@ pub fn open_dir(parent: RawFd, name: &CStr) -> Option<RawFd> {
 mod imp {
     use super::*;
     use std::ptr::read_unaligned as rd;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const ATTR_BIT_MAP_COUNT: u16 = 5;
     const CMN_NAME: u32 = 0x0000_0001;
@@ -64,6 +71,10 @@ mod imp {
     const FILE_LINKCOUNT: u32 = 0x0000_0001;
     const FILE_TOTALSIZE: u32 = 0x0000_0002;
     const FILE_ALLOCSIZE: u32 = 0x0000_0004;
+    // Extended common attributes: passed in `forkattr` with FSOPT_ATTR_CMN_EXTENDED.
+    const CMNEXT_CLONEID: u32 = 0x0000_0100;
+    const CMNEXT_CLONE_REFCNT: u32 = 0x0000_1000;
+    const FSOPT_ATTR_CMN_EXTENDED: u64 = 0x0000_0020;
     const VREG: u32 = 1;
     const VDIR: u32 = 2;
 
@@ -72,6 +83,10 @@ mod imp {
         bitmapcount: u16, reserved: u16,
         commonattr: u32, volattr: u32, dirattr: u32, fileattr: u32, forkattr: u32,
     }
+
+    /// Set once a listing failed with the clone attributes and worked without
+    /// them (a macOS too old to know them), so later listings don't ask again.
+    static NO_CLONE_ATTRS: AtomicBool = AtomicBool::new(false);
 
     thread_local! {
         static BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0u8; 256 * 1024]);
@@ -82,24 +97,43 @@ mod imp {
     /// entries have been read comfortably within the buffer.
     /// Returns false if the listing failed.
     pub fn list(fd: RawFd, apparent: bool, expected: Option<u32>, mut f: impl FnMut(Entry<'_>)) -> bool {
-        let al = AttrList {
+        // Clones only matter for space on disk, so apparent sizes skip them.
+        // Volumes that don't track clones (HFS+, NFS, ...) just leave the two
+        // attributes out of what they return.
+        let mut clones = !apparent && !NO_CLONE_ATTRS.load(Ordering::Relaxed);
+        let mut al = AttrList {
             bitmapcount: ATTR_BIT_MAP_COUNT, reserved: 0,
             commonattr: CMN_RETURNED | CMN_ERROR | CMN_NAME | CMN_DEVID | CMN_OBJTYPE | CMN_MODTIME | CMN_FILEID,
             volattr: 0,
             dirattr: DIR_ENTRYCOUNT | if apparent { 0 } else { DIR_ALLOCSIZE },
             fileattr: FILE_LINKCOUNT | if apparent { FILE_TOTALSIZE } else { FILE_ALLOCSIZE },
-            forkattr: 0,
+            forkattr: if clones { CMNEXT_CLONEID | CMNEXT_CLONE_REFCNT } else { 0 },
         };
         BUF.with(|b| {
             let mut buf = b.borrow_mut();
             let buf_len = buf.len();
             let mut seen: u32 = 0;
+            let mut retrying = false;
             loop {
                 let n = unsafe {
                     libc::getattrlistbulk(fd, &al as *const _ as *mut libc::c_void,
-                        buf.as_mut_ptr() as *mut libc::c_void, buf_len, 0)
+                        buf.as_mut_ptr() as *mut libc::c_void, buf_len,
+                        if clones { FSOPT_ATTR_CMN_EXTENDED } else { 0 })
                 };
+                if n < 0 && clones && seen == 0 {
+                    // The clone attributes may be what failed: a kernel that
+                    // doesn't know an attribute bit rejects the whole call
+                    // (macOS 27 answers ERANGE). Ask once more without them.
+                    clones = false;
+                    al.forkattr = 0;
+                    retrying = true;
+                    continue;
+                }
                 if n < 0 { return false; }
+                if retrying {
+                    NO_CLONE_ATTRS.store(true, Ordering::Relaxed);
+                    retrying = false;
+                }
                 if n == 0 { return true; }
                 let base = buf.as_ptr();
                 let mut p = base;
@@ -111,6 +145,7 @@ mod imp {
                         let r_cmn = rd(q as *const u32);
                         let r_dir = rd(q.add(8) as *const u32);
                         let r_file = rd(q.add(12) as *const u32);
+                        let r_ext = rd(q.add(16) as *const u32);
                         q = q.add(20);
                         let mut err = 0u32;
                         if r_cmn & CMN_ERROR != 0 { err = rd(q as *const u32); q = q.add(4); }
@@ -134,13 +169,17 @@ mod imp {
                         if r_cmn & CMN_FILEID != 0 { ino = rd(q as *const u64); q = q.add(8); }
                         let mut e = Entry {
                             name, dev, ino, nlink: 1, size: 0, mtime, dir_entries: None,
+                            clone_id: 0, clone_refs: 1,
                             kind: match objtype { VREG => Kind::File, VDIR => Kind::Dir, _ => Kind::Other },
                         };
                         if r_dir & DIR_ENTRYCOUNT != 0 { e.dir_entries = Some(rd(q as *const u32)); q = q.add(4); }
                         if r_dir & DIR_ALLOCSIZE != 0 { e.size = rd(q as *const u64); q = q.add(8); }
                         if r_file & FILE_LINKCOUNT != 0 { e.nlink = rd(q as *const u32); q = q.add(4); }
                         if r_file & FILE_TOTALSIZE != 0 { e.size = rd(q as *const u64); q = q.add(8); }
-                        if r_file & FILE_ALLOCSIZE != 0 { e.size = rd(q as *const u64); }
+                        if r_file & FILE_ALLOCSIZE != 0 { e.size = rd(q as *const u64); q = q.add(8); }
+                        // Extended common attributes follow the dir/file ones.
+                        if r_ext & CMNEXT_CLONEID != 0 { e.clone_id = rd(q as *const u64); q = q.add(8); }
+                        if r_ext & CMNEXT_CLONE_REFCNT != 0 { e.clone_refs = rd(q as *const u32).max(1); }
                         if err == 0 && !e.name.to_bytes().is_empty() { f(e); }
                         p = p.add(entry_len);
                     }
@@ -183,6 +222,7 @@ mod imp {
                 size: if apparent { st.st_size as u64 } else { st.st_blocks as u64 * 512 },
                 mtime: st.st_mtime.max(0) as u64,
                 dir_entries: None,
+                clone_id: 0, clone_refs: 1,
             });
         }
         unsafe { libc::closedir(dir) };

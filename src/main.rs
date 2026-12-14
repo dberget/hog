@@ -320,6 +320,17 @@ const KINDS: &[&str] = &[
 
 const LINK_SHARDS: usize = 64;
 
+/// A set of full clones (files sharing every block, e.g. made by `cp -c` or
+/// `clonefile`) as far as one scan has met it.
+struct CloneGroup {
+    /// Members counted in this scan.
+    seen: u32,
+    /// Members on the whole volume.
+    refs: u32,
+    /// Bytes charged to each member: the shared blocks divided by `refs`.
+    share: u64,
+}
+
 /// Immutable-ish dependency/object folders eligible for `--fast` cached reuse
 /// when their directory mtime hasn't changed since the previous snapshot.
 const FAST_CACHE_DIRS: &[&str] = &[
@@ -342,9 +353,23 @@ struct Ctx {
     fast_cache: Option<FastCache>,
     cache_hits: AtomicU64,
     seen_links: [Mutex<HashSet<(u64, u64)>>; LINK_SHARDS],
+    clones: [Mutex<HashMap<(u64, u64), CloneGroup>>; LINK_SHARDS], // keyed by (dev, clone id)
     big_files: Mutex<Vec<(u64, PathBuf)>>,
     kinds: Mutex<Vec<(&'static str, u64, u64, PathBuf)>>, // (kind, size, max_mtime, path)
     errors: AtomicU64,
+}
+
+impl Ctx {
+    /// Bytes counted in this scan that full clones outside it also hold, so
+    /// deleting everything scanned would not free them.
+    fn clone_shared_outside(&self) -> u64 {
+        self.clones.iter().map(|shard| {
+            shard.lock().unwrap().values()
+                .filter(|g| g.seen < g.refs)
+                .map(|g| g.share * g.seen as u64)
+                .sum::<u64>()
+        }).sum()
+    }
 }
 
 /// Zero-allocation stack linked-list of path segments, materialized only for
@@ -408,6 +433,18 @@ fn walk(
                     if !ctx.seen_links[shard].lock().unwrap().insert((e.dev, e.ino)) {
                         return;
                     }
+                }
+                // Full clones share one copy of their blocks. Charge each one
+                // an equal share, so the copy is counted once across the
+                // volume instead of once per clone.
+                let mut s = s;
+                if e.clone_refs > 1 {
+                    s /= e.clone_refs as u64;
+                    let shard = (e.clone_id as usize) & (LINK_SHARDS - 1);
+                    ctx.clones[shard].lock().unwrap()
+                        .entry((e.dev, e.clone_id))
+                        .or_insert(CloneGroup { seen: 0, refs: e.clone_refs, share: s })
+                        .seen += 1;
                 }
                 size += s;
                 count += 1;
@@ -640,6 +677,7 @@ fn new_ctx(
         fast_cache,
         cache_hits: AtomicU64::new(0),
         seen_links: std::array::from_fn(|_| Mutex::new(HashSet::new())),
+        clones: std::array::from_fn(|_| Mutex::new(HashMap::new())),
         big_files: Mutex::new(Vec::new()),
         kinds: Mutex::new(Vec::new()),
         errors: AtomicU64::new(0),
@@ -660,6 +698,8 @@ fn mtime_to_age_days(mtime: u64) -> Option<u64> {
 
 /// Returns `(size_bytes, max_mtime_secs)` using deep traversal so staleness
 /// reflects the most recently modified file inside a directory.
+/// The size is what deleting `path` would free: blocks that full clones
+/// outside `path` also hold are left out.
 fn measure_path(path: &Path, cross: bool, apparent: bool) -> Option<(u64, u64)> {
     if path.is_file() {
         let md = std::fs::metadata(path).ok()?;
@@ -673,7 +713,7 @@ fn measure_path(path: &Path, cross: bool, apparent: bool) -> Option<(u64, u64)> 
     let ctx = new_ctx(dev, cross, apparent, 0, 0, u64::MAX, false, None);
     let seg = PathSeg { parent: None, name: path.as_os_str().as_bytes() };
     let (sz, _, max_mt, _) = walk(fd, &seg, 0, true, None, &ctx);
-    Some((sz, max_mt))
+    Some((sz.saturating_sub(ctx.clone_shared_outside()), max_mt))
 }
 
 fn suggest_rule_cmd(path: &str) -> String {
@@ -1793,6 +1833,10 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
             moved.sort_by_key(|(_, d)| std::cmp::Reverse(d.unsigned_abs()));
         }
 
+        let hits = ctx.cache_hits.load(Ordering::Relaxed);
+        // Subtrees reused from the `--fast` cache weren't walked, so clones
+        // inside them would look like clones outside the scan.
+        let clone_shared_outside = if hits == 0 { ctx.clone_shared_outside() } else { 0 };
         let mut kinds = std::mem::take(&mut *ctx.kinds.lock().unwrap());
         kinds.sort_unstable_by(|x, y| y.1.cmp(&x.1));
         let mut files = ctx.big_files.into_inner().unwrap();
@@ -1840,6 +1884,7 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
                 ("size", Val::UInt(tree.size)),
                 ("size_human", Val::Str(human(tree.size))),
                 ("files", Val::UInt(tree.count)),
+                ("clone_shared_outside_bytes", Val::UInt(clone_shared_outside)),
                 ("elapsed_secs", Val::Num((secs * 1000.0).round() / 1000.0)),
                 ("unreadable", Val::UInt(errors)),
                 ("children", Val::Arr(top_children)),
@@ -1848,7 +1893,6 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
                 ("largest_files", Val::Arr(files_json)),
             ]));
         } else {
-            let hits = ctx.cache_hits.load(Ordering::Relaxed);
             println!("\n{}  {}  ({} files, {:.2}s{}{ }){}", human(tree.size), key, tree.count, secs,
                 match errors { 0 => String::new(), e => format!(", {e} unreadable") },
                 match hits { 0 => String::new(), h => format!(", {h} cached subtrees") },
@@ -1856,6 +1900,10 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
                     Some(p) => format!("  {} since last scan {}", { let d = change(Some(p), &key, tree.size); if d.is_empty() { "±0".into() } else { d } }, ago(p.ts)),
                     None => "  (first scan here: changes show from next time)".into(),
                 });
+            if clone_shared_outside >= 1 << 20 {
+                println!("        ({} of this is shared with APFS clones outside this folder; deleting it would not free that space)",
+                    human(clone_shared_outside));
+            }
             print_tree(&tree, &key, a, prev, "", 0);
 
             if let Some(p) = prev {
@@ -1957,5 +2005,51 @@ mod tests {
         dedup_nested_candidates(&mut cands);
         let paths: Vec<&str> = cands.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(paths, vec!["/a/.next", "/a/.next-other"]);
+    }
+
+    /// Full clones share one copy of their data: a folder holding all of them
+    /// is charged for it once, and a folder holding only some of them frees
+    /// nothing when deleted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clones_are_counted_once() {
+        use std::io::Write;
+        const LEN: u64 = 4 << 20;
+        let base = std::env::temp_dir().join(format!("hog-clone-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let copies = base.join("copies");
+        std::fs::create_dir_all(&copies).unwrap();
+        let orig = base.join("orig.bin");
+        let mut f = std::fs::File::create(&orig).unwrap();
+        f.write_all(&vec![0xA5u8; LEN as usize]).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).unwrap();
+        let cloned = ["a.bin", "b.bin"].iter().all(|name| unsafe {
+            libc::clonefile(c(&orig).as_ptr(), c(&copies.join(name)).as_ptr(), 0) == 0
+        });
+        // Skip where the temp folder can't clone files, or the system doesn't
+        // report clone counts.
+        let mut tracked = false;
+        if cloned {
+            let (fd, _) = open_root(&copies).unwrap();
+            scan::list(fd, false, None, |e| tracked |= e.clone_refs == 3);
+            unsafe { libc::close(fd) };
+        }
+        if !tracked {
+            let _ = std::fs::remove_dir_all(&base);
+            eprintln!("skipped: no clone tracking in {}", base.display());
+            return;
+        }
+        let (all, _) = measure_path(&base, false, false).unwrap();
+        let (some, _) = measure_path(&copies, false, false).unwrap();
+        let (apparent, _) = measure_path(&base, false, true).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        // Three names, one copy on disk (each is charged a third, rounded down).
+        assert!(all > LEN * 9 / 10 && all < LEN * 3 / 2, "all three clones measured {all}");
+        // The original outside `copies` still holds the data.
+        assert!(some < LEN / 2, "two of the three clones measured {some}");
+        // Apparent size is file length, so every clone counts in full.
+        assert!(apparent >= LEN * 3, "apparent size measured {apparent}");
     }
 }
