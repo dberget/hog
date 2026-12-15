@@ -16,13 +16,13 @@ A fast, self-learning, agent-friendly disk space CLI written in Rust.
 
 Machine: Apple M3 Pro (11 cores: 5 performance + 6 efficiency), 18 GB RAM, internal SSD, APFS, macOS 26.7. Caches were warm: each tree had been scanned at least once before. Times are wall clock.
 
-**A whole home folder: 290G, 3.56M files**
+**Earlier full-scan benchmarks on a 290G home folder with 3.56M files**
 
 | Tool | Time |
 |---|---|
 | `hog` v1 (`std::fs::read_dir` + `lstat` per entry) | 36.8s |
 | `hog` v2 (`getattrlistbulk`) | 29.2s |
-| **`hog` (current: `DIR_ENTRYCOUNT` + zero-copy + pruned tree)** | **19.1s** |
+| **`hog` with `DIR_ENTRYCOUNT`, zero-copy parsing and tree pruning** | **19.1s** |
 
 **A tree of code projects: 127G, 1.13M files**
 
@@ -31,7 +31,7 @@ Machine: Apple M3 Pro (11 cores: 5 performance + 6 efficiency), 18 GB RAM, inter
 | `du -sk` | 43.8s | 38.3s | — | — |
 | `hog` v1 (`read_dir` + `lstat`) | 6.7s | 6.1s | — | — |
 | `hog` v2 (`getattrlistbulk`) | 4.6s | 5.8s | 0.35s | 25.1 MB |
-| **`hog` (current)** | **4.0s** | **4.3s** | **0.16s** | **11.5–17.5 MB** |
+| **`hog` with tree pruning** | **4.0s** | **4.3s** | **0.16s** | **11.5–17.5 MB** |
 
 That is ~9–11× faster than `du`, with user-space CPU and peak memory cut roughly in half vs. v2.
 
@@ -53,7 +53,11 @@ That is ~9–11× faster than `du`, with user-space CPU and peak memory cut roug
 | 16 | 4.0s | 0.29s | 23.9s |
 | 22 | 4.2s | 0.34s | 32.0s |
 
-Almost all time is spent in the APFS kernel answering metadata calls; `hog`'s own code uses ~0.16s of CPU. Moderate oversubscription keeps more metadata requests in flight without excessive VFS lock contention, so `hog` defaults to `2×` cores (clamped to 12–22).
+Most of the CPU time in this benchmark went to APFS metadata calls. Moderate oversubscription keeps more metadata requests in flight without excessive VFS lock contention, so `hog` defaults to 1.5× the available cores, rounded down and clamped to 12–22 workers. Set `RAYON_NUM_THREADS` to override this.
+
+**Comparing local builds**
+
+Run `python3 scripts/bench.py ~/code /path/to/old/hog target/release/hog` after `cargo build --release --locked`. Pick a quiet tree and keep `TMPDIR` outside it. The script warms each binary, alternates their order and prints median wall times over five runs, plus peak RSS on macOS. It checks for differences in scan results and measures `hog hot` separately using 15 synthetic snapshots of 15,000 paths each. Each build gets an isolated `HOG_HOME`.
 
 **Accuracy against `du -sk`**
 
@@ -89,7 +93,7 @@ hog mem --group --json
 # Scan a directory (saves a snapshot so future runs show deltas)
 hog ~/github
 
-# Fast rescan reusing unchanged node_modules/.venv/Pods/.git/objects from the last snapshot
+# Estimate with cached dependency sizes and counts from the last snapshot
 hog --fast ~/github
 
 # Run built-in bloat checks (Chrome Service Worker bug, Xcode, Electron, caches, APFS snapshots)
@@ -115,6 +119,12 @@ hog clean --checks --apply
 ```
 
 Add `--json` to any command for machine-readable output.
+
+### What `--fast` reuses
+
+After a saved scan, `--fast` can skip `node_modules`, `.venv`, `venv`, `Pods`, `objects` and `.gradle` directories of at least 10 MiB if their inode and directory modification time still match. Older snapshots still work for comparisons. The first scan after upgrading populates the extra cache fields.
+
+Cached folders retain their sizes, file counts, newest modification times and historical descendant sizes. The JSON field `cached_subtrees` shows how many folders were skipped. Edits inside nested directories can leave the parent timestamp unchanged. The largest-file list and printed tree only show details from paths visited on this run. Use a regular scan to check deep changes or refresh the list. Both `--apparent` and `--cross-mounts` bypass the cache.
 
 ## Agent Skill
 

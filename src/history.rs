@@ -7,6 +7,7 @@
 //!   snapshots/<root-hash>/<ts>.tsv:
 //!     #hog1<TAB>unix-seconds<TAB>root
 //!     size<TAB>absolute-path
+//!     #dir<TAB>inode<TAB>mtime-ns<TAB>file-count<TAB>newest-seconds<TAB>absolute-path
 //!   events.tsv:
 //!     ts<TAB>kind<TAB>bytes<TAB>rule_id<TAB>path
 
@@ -21,10 +22,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const RECORD_MIN: u64 = 10 << 20;
 const KEEP_PER_ROOT: usize = 60;
 
+/// Optional scan metadata. Older readers skip these non-numeric TSV rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CachedDir {
+    pub ino: u64,
+    pub mtime_ns: u64,
+    pub count: u64,
+    pub newest: u64,
+}
+
 pub struct Snap {
     pub ts: u64,
     pub root: String,
     pub sizes: HashMap<String, u64>,
+    pub cache: HashMap<String, CachedDir>,
 }
 
 pub fn now() -> u64 {
@@ -53,6 +64,10 @@ fn root_key(root: &str) -> String {
 }
 
 pub fn save(root: &str, ts: u64, entries: &[(String, u64)]) -> std::io::Result<PathBuf> {
+    save_scan(root, ts, entries, &HashMap::new())
+}
+
+pub fn save_scan(root: &str, ts: u64, entries: &[(String, u64)], cache: &HashMap<String, CachedDir>) -> std::io::Result<PathBuf> {
     let d = dir().join(root_key(root));
     fs::create_dir_all(&d)?;
     // File name is just for ordering; bump it if two scans land in one second.
@@ -63,6 +78,11 @@ pub fn save(root: &str, ts: u64, entries: &[(String, u64)]) -> std::io::Result<P
     writeln!(w, "#hog1\t{ts}\t{root}")?;
     for (path, size) in entries {
         if !path.contains('\n') { writeln!(w, "{size}\t{path}")?; }
+    }
+    for (path, c) in cache {
+        if !path.contains('\n') {
+            writeln!(w, "#dir\t{}\t{}\t{}\t{}\t{path}", c.ino, c.mtime_ns, c.count, c.newest)?;
+        }
     }
     w.flush()?;
     // Prune the oldest snapshots of this root.
@@ -113,34 +133,54 @@ fn list(d: &Path) -> Vec<PathBuf> {
         .filter(|p| p.extension().is_some_and(|x| x == "tsv")).collect()).unwrap_or_default()
 }
 
-fn read(p: &Path) -> Option<Snap> {
-    let mut lines = BufReader::new(fs::File::open(p).ok()?).lines();
-    let head = lines.next()?.ok()?;
-    let mut h = head.splitn(3, '\t');
+fn snapshot_rows(text: &str) -> Option<(u64, &str, std::str::Lines<'_>)> {
+    let mut lines = text.lines();
+    let mut h = lines.next()?.splitn(3, '\t');
     if h.next()? != "#hog1" { return None; }
-    let ts = h.next()?.parse().ok()?;
-    let root = h.next()?.to_string();
+    Some((h.next()?.parse().ok()?, h.next()?, lines))
+}
+
+fn size_row(line: &str) -> Option<(&str, u64)> {
+    let (size, path) = line.split_once('\t')?;
+    Some((path, size.parse().ok()?))
+}
+
+fn read(p: &Path, load_cache: bool) -> Option<Snap> {
+    let text = fs::read_to_string(p).ok()?;
+    let (ts, root, lines) = snapshot_rows(&text)?;
     let mut sizes = HashMap::new();
-    for l in lines.map_while(Result::ok) {
-        if let Some((s, path)) = l.split_once('\t') {
-            if let Ok(s) = s.parse() { sizes.insert(path.to_string(), s); }
+    let mut cache = HashMap::new();
+    for l in lines {
+        if load_cache && let Some(rest) = l.strip_prefix("#dir\t") {
+            let mut fields = rest.splitn(5, '\t');
+            let info = CachedDir {
+                ino: fields.next()?.parse().ok()?,
+                mtime_ns: fields.next()?.parse().ok()?,
+                count: fields.next()?.parse().ok()?,
+                newest: fields.next()?.parse().ok()?,
+            };
+            cache.insert(fields.next()?.to_string(), info);
+            continue;
+        }
+        if let Some((path, size)) = size_row(l) {
+            sizes.insert(path.to_owned(), size);
         }
     }
-    Some(Snap { ts, root, sizes })
+    Some(Snap { ts, root: root.to_owned(), sizes, cache })
 }
 
 /// The most recent earlier snapshot of exactly this root.
-pub fn latest(root: &str) -> Option<Snap> {
+pub fn latest(root: &str, load_cache: bool) -> Option<Snap> {
     let mut files = list(&dir().join(root_key(root)));
     files.sort_by_key(|p| p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u64>().ok()));
-    files.iter().rev().find_map(|p| read(p))
+    files.iter().rev().filter_map(|p| read(p, load_cache)).find(|s| s.root == root)
 }
 
-pub fn all() -> Vec<Snap> {
-    let mut out: Vec<Snap> = fs::read_dir(dir()).map(|r| r.flatten()
-        .flat_map(|e| list(&e.path())).filter_map(|p| read(&p)).collect()).unwrap_or_default();
-    out.sort_by_key(|s| s.ts);
-    out
+/// Strict ancestors of an absolute snapshot path, including the filesystem root.
+pub fn parents(path: &str) -> impl Iterator<Item = &str> {
+    path.rmatch_indices('/')
+        .filter(move |_| path != "/")
+        .map(move |(i, _)| &path[..i.max(1)])
 }
 
 /// Days since a file or directory was last modified.
@@ -177,18 +217,32 @@ impl Spot {
 /// concrete rule targets.
 pub fn hotspots(limit: usize, min: u64, active_rules: &[Rule]) -> Vec<Spot> {
     let mut spots: HashMap<String, Spot> = HashMap::new();
-    let snaps = all();
     let clean_stats = load_clean_stats();
-    // A scanned root ("~") is never itself a useful hotspot.
-    let roots: HashSet<&str> = snaps.iter().map(|s| s.root.as_str()).collect();
-    for snap in &snaps {
-        for (path, &size) in &snap.sizes {
-            let s = spots.entry(path.clone()).or_insert(Spot {
-                path: path.clone(), first_ts: snap.ts, first: size,
-                last_ts: snap.ts, last: size, peak: size, seen: 0,
-                clean_count: 0, reclaimed_total: 0,
-            });
-            if snap.ts >= s.last_ts { s.last_ts = snap.ts; s.last = size; }
+    // Hold one snapshot at a time. Directory iteration isn't chronological,
+    // so compare timestamps explicitly. Numeric filename breaks same-second ties.
+    let mut files: Vec<_> = fs::read_dir(dir()).map(|entries| {
+        entries.flatten().flat_map(|e| list(&e.path())).collect()
+    }).unwrap_or_default();
+    files.sort_by_key(|p| p.file_stem().and_then(|s| s.to_str()?.parse::<u64>().ok()));
+    let mut roots = HashSet::new();
+    for file in files {
+        let Ok(text) = fs::read_to_string(file) else { continue; };
+        let Some((ts, root, rows)) = snapshot_rows(&text) else { continue; };
+        roots.insert(root.to_owned());
+        // Borrow each path from this snapshot. Duplicate rows count once,
+        // with the last size winning, as in the normal snapshot reader.
+        let sizes: HashMap<_, _> = rows.filter_map(size_row).collect();
+        for (path, size) in sizes {
+            let Some(s) = spots.get_mut(path) else {
+                spots.insert(path.to_owned(), Spot {
+                    path: path.to_owned(), first_ts: ts, first: size,
+                    last_ts: ts, last: size, peak: size, seen: 1,
+                    clean_count: 0, reclaimed_total: 0,
+                });
+                continue;
+            };
+            if ts < s.first_ts { s.first_ts = ts; s.first = size; }
+            if ts >= s.last_ts { s.last_ts = ts; s.last = size; }
             s.peak = s.peak.max(size);
             s.seen += 1;
         }
@@ -240,12 +294,18 @@ pub fn hotspots(limit: usize, min: u64, active_rules: &[Rule]) -> Vec<Spot> {
         })
         .collect();
     // Drop a folder when a subfolder holds >= 70% of it (the subfolder is the real spot).
-    let sizes: Vec<(String, u64)> = cand.iter().map(|s| (s.path.clone(), s.last)).collect();
-    cand.retain(|s| {
-        if rule_targets.contains(&s.path) { return true; }
-        let pre = format!("{}/", s.path.trim_end_matches('/'));
-        !sizes.iter().any(|(p, sz)| p.starts_with(&pre) && *sz as f64 >= 0.7 * s.last as f64)
-    });
+    let sizes: HashMap<_, _> = cand.iter().map(|s| (s.path.as_str(), s.last)).collect();
+    let mut redundant = HashSet::new();
+    for child in &cand {
+        for parent in parents(&child.path) {
+            if let Some(&size) = sizes.get(parent)
+                && child.last as f64 >= 0.7 * size as f64
+            {
+                redundant.insert(parent.to_string());
+            }
+        }
+    }
+    cand.retain(|s| rule_targets.contains(&s.path) || !redundant.contains(&s.path));
     // Never truncate concrete rule targets behind the top-N learned hotspots.
     let (mut pinned, mut learned): (Vec<Spot>, Vec<Spot>) =
         cand.into_iter().partition(|s| rule_targets.contains(&s.path));

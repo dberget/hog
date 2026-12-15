@@ -7,7 +7,8 @@
 
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -79,7 +80,7 @@ struct ScanArgs {
     /// Use apparent size (file length) instead of space allocated on disk
     #[arg(short, long)]
     apparent: bool,
-    /// Reuse cached sizes from the last snapshot for unchanged dependency/object folders (node_modules, .venv, Pods, .git/objects)
+    /// Estimate using dependency folders with unchanged directory mtimes. Deep edits can be missed
     #[arg(long)]
     fast: bool,
 }
@@ -339,29 +340,57 @@ const FAST_CACHE_DIRS: &[&str] = &[
     "node_modules", ".venv", "venv", "Pods", "objects", ".gradle",
 ];
 
-struct FastCache {
-    ts: u64,
-    sizes: HashMap<String, u64>,
+/// Avoid constructing paths or acquiring a lock once the file cannot
+/// make the top N. The cutoff only increases, so a stale read is harmless.
+struct LargestFiles {
+    limit: usize,
+    cutoff: AtomicU64,
+    heap: Mutex<BinaryHeap<Reverse<(u64, PathBuf)>>>,
 }
 
-struct Ctx {
+impl LargestFiles {
+    fn new(limit: usize, min: u64) -> Self {
+        Self { limit, cutoff: AtomicU64::new(min), heap: Mutex::new(BinaryHeap::new()) }
+    }
+
+    fn consider(&self, size: u64, path: impl FnOnce() -> PathBuf) {
+        if self.limit == 0 || size < self.cutoff.load(Ordering::Relaxed) { return; }
+        let mut heap = self.heap.lock().unwrap();
+        if heap.len() == self.limit {
+            let Reverse((smallest, _)) = heap.peek().unwrap();
+            if size <= *smallest { return; }
+            heap.pop();
+        }
+        heap.push(Reverse((size, path())));
+        if heap.len() == self.limit {
+            let Reverse((smallest, _)) = heap.peek().unwrap();
+            self.cutoff.store(smallest.saturating_add(1), Ordering::Relaxed);
+        }
+    }
+
+    fn sorted(self) -> Vec<(u64, PathBuf)> {
+        self.heap.into_inner().unwrap().into_sorted_vec().into_iter().map(|v| v.0).collect()
+    }
+}
+
+struct Ctx<'a> {
     dev: u64,
     cross: bool,
     apparent: bool,
-    min_file: u64,
     keep_depth: usize,
     keep_min: u64,
     track_kinds: bool,
-    fast_cache: Option<FastCache>,
-    cache_hits: AtomicU64,
+    fast_cache: Option<&'a history::Snap>,
+    cache_hits: Mutex<HashSet<String>>,
+    cache_out: Option<Mutex<HashMap<String, history::CachedDir>>>,
     seen_links: [Mutex<HashSet<(u64, u64)>>; LINK_SHARDS],
     clones: [Mutex<HashMap<(u64, u64), CloneGroup>>; LINK_SHARDS],
-    big_files: Mutex<Vec<(u64, PathBuf)>>,
+    big_files: LargestFiles,
     kinds: Mutex<Vec<(&'static str, u64, u64, PathBuf)>>, // (kind, size, max_mtime, path)
     errors: AtomicU64,
 }
 
-impl Ctx {
+impl Ctx<'_> {
     /// Bytes counted in this scan that full clones outside it also hold, so
     /// deleting everything scanned would not free them.
     fn clone_shared_outside(&self) -> u64 {
@@ -416,8 +445,8 @@ fn walk(
     let mut count = 0u64;
     let mut max_mtime = 0u64;
     let mut dir_buf: Vec<u8> = Vec::new();
-    // (start, end, expected_entries, dir_mtime)
-    let mut subdirs: Vec<(usize, usize, Option<u32>, u64)> = Vec::new();
+    // Offsets into dir_buf, entry count, inode and directory modification time.
+    let mut subdirs = Vec::new();
     let eager = eager_clones || sibling_eager.is_some_and(|f| f.load(Ordering::Relaxed));
     let mut regular_files = 0u32;
     let mut uncached_clones = 0u32;
@@ -431,7 +460,7 @@ fn walk(
                     let bytes = e.name.to_bytes_with_nul();
                     let start = dir_buf.len();
                     dir_buf.extend_from_slice(bytes);
-                    subdirs.push((start, dir_buf.len(), e.dir_entries, e.mtime));
+                    subdirs.push((start, dir_buf.len(), e.dir_entries, e.ino, e.mtime_ns));
                 }
             }
             _ => {
@@ -496,10 +525,7 @@ fn walk(
                 }
                 size += s;
                 count += 1;
-                if ctx.min_file > 0 && s >= ctx.min_file {
-                    let p = seg.to_path_buf(Some(e.name.to_bytes()));
-                    ctx.big_files.lock().unwrap().push((s, p));
-                }
+                ctx.big_files.consider(s, || seg.to_path_buf(Some(e.name.to_bytes())));
             }
         }
     });
@@ -516,128 +542,79 @@ fn walk(
     }
     let child_eager = if regular_files == 0 { eager } else { dense_new_clones };
 
-    let try_fast_hit = |name_bytes: &[u8], dir_mtime: u64, child_seg: &PathSeg<'_>| -> Option<u64> {
-        let fc = ctx.fast_cache.as_ref()?;
-        if dir_mtime == 0 || dir_mtime > fc.ts { return None; }
-        let name_str = std::str::from_utf8(name_bytes).ok()?;
-        if !FAST_CACHE_DIRS.contains(&name_str) { return None; }
-        let p = child_seg.to_path_buf(None).display().to_string();
-        let cached = *fc.sizes.get(&p)?;
-        ctx.cache_hits.fetch_add(1, Ordering::Relaxed);
-        Some(cached)
-    };
-
-    let mut children: Vec<Node> = Vec::new();
-    if subdirs.is_empty() {
-        unsafe { libc::close(fd) };
-    } else if subdirs.len() == 1 {
-        let (start, end, exp, dir_mtime) = subdirs[0];
+    let single = subdirs.len() == 1;
+    let sibling_hint = AtomicBool::new(child_eager);
+    let visit = |&(start, end, exp, ino, mtime_ns): &(usize, usize, Option<u32>, u64, u64)| {
         let name_bytes = &dir_buf[start..end - 1];
         let child_seg = PathSeg { parent: Some(seg), name: name_bytes };
-        let kind = if !ctx.track_kinds || in_kind {
-            None
-        } else {
-            std::str::from_utf8(name_bytes)
-                .ok()
-                .and_then(|n| KINDS.iter().find(|k| **k == n).copied())
-        };
-        if let Some(cs) = try_fast_hit(name_bytes, dir_mtime, &child_seg) {
-            unsafe { libc::close(fd) };
-            if let Some(k) = kind {
-                ctx.kinds.lock().unwrap().push((k, cs, dir_mtime, child_seg.to_path_buf(None)));
-            }
-            size += cs;
-            if dir_mtime > max_mtime { max_mtime = dir_mtime; }
-            if level < ctx.keep_depth || cs >= ctx.keep_min {
-                children.push(Node {
-                    name: String::from_utf8_lossy(name_bytes).into_owned(),
-                    size: cs, count: 0, children: Vec::new(),
-                });
-            }
+        let name = std::str::from_utf8(name_bytes).ok();
+        let kind = if ctx.track_kinds && !in_kind {
+            name.and_then(|n| KINDS.iter().find(|k| **k == n).copied())
+        } else { None };
+        let cache_path = if (ctx.fast_cache.is_some() || ctx.cache_out.is_some())
+            && mtime_ns != 0 && ino != 0 && name.is_some_and(|n| FAST_CACHE_DIRS.contains(&n))
+        {
+            child_seg.to_path_buf(None).into_os_string().into_string().ok()
+        } else { None };
+        let hit = cache_path.as_ref().and_then(|path| {
+            let snap = ctx.fast_cache?;
+            let meta = snap.cache.get(path)?;
+            if meta.ino != ino || meta.mtime_ns != mtime_ns { return None; }
+            let size = *snap.sizes.get(path)?;
+            ctx.cache_hits.lock().unwrap().insert(path.clone());
+            Some((size, meta.count, meta.newest, Vec::new()))
+        });
+        // Don't cache a partial walk. A concurrent failure in another subtree
+        // can cause a conservative miss but won't disable the entire snapshot.
+        let errors_before = ctx.errors.load(Ordering::Relaxed);
+        let (cs, cc, cm, cch) = if let Some(cached) = hit {
+            if single { unsafe { libc::close(fd) }; }
+            cached
         } else {
             let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&dir_buf[start..end]) };
-            let cfd = scan::open_dir(fd, cstr);
-            unsafe { libc::close(fd) };
-            if let Some(cfd) = cfd {
-                let (cs, cc, cm, cch) = walk(cfd, &child_seg, level + 1, in_kind || kind.is_some(), exp, child_eager, None, ctx);
-                let eff_m = cm.max(dir_mtime);
-                if let Some(k) = kind {
-                    ctx.kinds.lock().unwrap().push((k, cs, eff_m, child_seg.to_path_buf(None)));
-                }
-                size += cs;
-                count += cc;
-                if eff_m > max_mtime { max_mtime = eff_m; }
-                if level < ctx.keep_depth || cs >= ctx.keep_min {
-                    children.push(Node {
-                        name: String::from_utf8_lossy(name_bytes).into_owned(),
-                        size: cs, count: cc, children: cch,
-                    });
-                }
-            } else {
+            let child = scan::open_dir(fd, cstr);
+            // Release single-child ancestors before descending down a long chain.
+            if single { unsafe { libc::close(fd) }; }
+            let Some(child) = child else {
                 ctx.errors.fetch_add(1, Ordering::Relaxed);
-            }
+                return None;
+            };
+            walk(child, &child_seg, level + 1, in_kind || kind.is_some(),
+                exp, child_eager, (!single).then_some(&sibling_hint), ctx)
+        };
+        let newest = cm.max(mtime_ns / 1_000_000_000);
+        if let Some(k) = kind {
+            ctx.kinds.lock().unwrap().push((k, cs, newest, child_seg.to_path_buf(None)));
         }
-    } else {
-        let child_sibling_eager = AtomicBool::new(child_eager);
-        let results: Vec<(u64, u64, u64, Option<Node>)> = subdirs
-            .par_iter()
-            .filter_map(|&(start, end, exp, dir_mtime)| {
-                let name_bytes = &dir_buf[start..end - 1];
-                let child_seg = PathSeg { parent: Some(seg), name: name_bytes };
-                let kind = if !ctx.track_kinds || in_kind {
-                    None
-                } else {
-                    std::str::from_utf8(name_bytes)
-                        .ok()
-                        .and_then(|n| KINDS.iter().find(|k| **k == n).copied())
-                };
-                if let Some(cs) = try_fast_hit(name_bytes, dir_mtime, &child_seg) {
-                    if let Some(k) = kind {
-                        ctx.kinds.lock().unwrap().push((k, cs, dir_mtime, child_seg.to_path_buf(None)));
-                    }
-                    let node = if level < ctx.keep_depth || cs >= ctx.keep_min {
-                        Some(Node {
-                            name: String::from_utf8_lossy(name_bytes).into_owned(),
-                            size: cs, count: 0, children: Vec::new(),
-                        })
-                    } else { None };
-                    return Some((cs, 0, dir_mtime, node));
-                }
-                let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&dir_buf[start..end]) };
-                let cfd = match scan::open_dir(fd, cstr) {
-                    Some(cfd) => cfd,
-                    None => { ctx.errors.fetch_add(1, Ordering::Relaxed); return None; }
-                };
-                let (cs, cc, cm, cch) = walk(
-                    cfd, &child_seg, level + 1, in_kind || kind.is_some(),
-                    exp, child_eager, Some(&child_sibling_eager), ctx,
-                );
-                let eff_m = cm.max(dir_mtime);
-                if let Some(k) = kind {
-                    ctx.kinds.lock().unwrap().push((k, cs, eff_m, child_seg.to_path_buf(None)));
-                }
-                let node = if level < ctx.keep_depth || cs >= ctx.keep_min {
-                    Some(Node {
-                        name: String::from_utf8_lossy(name_bytes).into_owned(),
-                        size: cs, count: cc, children: cch,
-                    })
-                } else {
-                    None
-                };
-                Some((cs, cc, eff_m, node))
-            })
-            .collect();
-        unsafe { libc::close(fd) };
-        for (cs, cc, cm, node) in results {
-            size += cs;
-            count += cc;
-            if cm > max_mtime { max_mtime = cm; }
-            if let Some(n) = node {
-                children.push(n);
-            }
+        if cs >= history::RECORD_MIN
+            && let (Some(out), Some(path)) = (&ctx.cache_out, cache_path)
+            && ctx.errors.load(Ordering::Relaxed) == errors_before
+        {
+            out.lock().unwrap().insert(path, history::CachedDir { ino, mtime_ns, count: cc, newest });
         }
-        if children.len() > 1 {
-            children.sort_unstable_by(|a, b| b.size.cmp(&a.size));
+        let node = (level < ctx.keep_depth || cs >= ctx.keep_min).then(|| Node {
+            name: String::from_utf8_lossy(name_bytes).into_owned(),
+            size: cs, count: cc, children: cch,
+        });
+        Some((cs, cc, newest, node))
+    };
+    let mut children = Vec::new();
+    let mut add = |(cs, cc, cm, node)| {
+        size += cs;
+        count += cc;
+        max_mtime = max_mtime.max(cm);
+        if let Some(n) = node { children.push(n); }
+    };
+    match subdirs.as_slice() {
+        [] => unsafe { libc::close(fd); },
+        [only] => {
+            if let Some(item) = visit(only) { add(item); }
+        }
+        _ => {
+            let results: Vec<_> = subdirs.par_iter().filter_map(visit).collect();
+            unsafe { libc::close(fd) };
+            results.into_iter().for_each(add);
+            children.sort_unstable_by_key(|n| Reverse(n.size));
         }
     }
     (size, count, max_mtime, children)
@@ -729,19 +706,19 @@ fn new_ctx(
     dev: u64,
     cross: bool,
     apparent: bool,
-    min_file: u64,
+    big_files: LargestFiles,
     keep_depth: usize,
     keep_min: u64,
     track_kinds: bool,
-    fast_cache: Option<FastCache>,
-) -> Ctx {
+    fast_cache: Option<&history::Snap>,
+) -> Ctx<'_> {
     Ctx {
-        dev, cross, apparent, min_file, keep_depth, keep_min, track_kinds,
+        dev, cross, apparent, big_files, keep_depth, keep_min, track_kinds,
         fast_cache,
-        cache_hits: AtomicU64::new(0),
+        cache_hits: Mutex::new(HashSet::new()),
+        cache_out: None,
         seen_links: std::array::from_fn(|_| Mutex::new(HashSet::new())),
         clones: std::array::from_fn(|_| Mutex::new(HashMap::new())),
-        big_files: Mutex::new(Vec::new()),
         kinds: Mutex::new(Vec::new()),
         errors: AtomicU64::new(0),
     }
@@ -786,7 +763,7 @@ fn measure_path(path: &Path, cross: bool, apparent: bool) -> Option<(u64, u64)> 
         return Some((freeable, mt));
     }
     let (fd, dev) = open_root(path)?;
-    let ctx = new_ctx(dev, cross, apparent, 0, 0, u64::MAX, false, None);
+    let ctx = new_ctx(dev, cross, apparent, LargestFiles::new(0, 0), 0, u64::MAX, false, None);
     let seg = PathSeg { parent: None, name: path.as_os_str().as_bytes() };
     let (sz, _, max_mt, _) = walk(fd, &seg, 0, true, None, false, None, &ctx);
     Some((sz.saturating_sub(ctx.clone_shared_outside()), max_mt))
@@ -1104,18 +1081,15 @@ struct Candidate {
 /// (prevents deleting `.next` and then trying to delete `.next/dev/...`).
 fn dedup_nested_candidates(cands: &mut Vec<Candidate>) {
     cands.sort_by(|a, b| a.path.len().cmp(&b.path.len()).then_with(|| a.path.cmp(&b.path)));
-    let mut kept: Vec<Candidate> = Vec::with_capacity(cands.len());
-    for c in cands.drain(..) {
-        let is_child = kept.iter().any(|p| {
-            let pre = p.path.trim_end_matches('/');
-            c.path.starts_with(pre) && c.path.as_bytes().get(pre.len()) == Some(&b'/')
-        });
-        if !is_child {
-            kept.push(c);
+    let mut kept = HashSet::with_capacity(cands.len());
+    cands.retain(|c| {
+        if history::parents(&c.path).any(|p| kept.contains(p)) {
+            return false;
         }
-    }
-    kept.sort_by(|a, b| b.size.cmp(&a.size));
-    *cands = kept;
+        let key = c.path.trim_end_matches('/');
+        kept.insert(if key.is_empty() { "/".into() } else { key.to_owned() })
+    });
+    cands.sort_by_key(|c| Reverse(c.size));
 }
 
 fn collect_candidates(paths: &[PathBuf], hot: bool, use_checks: bool, min: u64, top: usize, cross: bool) -> (Vec<Candidate>, Vec<Rule>) {
@@ -1170,7 +1144,7 @@ fn collect_candidates(paths: &[PathBuf], hot: bool, use_checks: bool, min: u64, 
     for root in &scan_paths {
         let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
         let Some((fd, dev)) = open_root(&root) else { continue; };
-        let ctx = new_ctx(dev, cross, false, 0, 2, min, true, None);
+        let ctx = new_ctx(dev, cross, false, LargestFiles::new(0, 0), 2, min, true, None);
         let seg = PathSeg { parent: None, name: root.as_os_str().as_bytes() };
         let (size, count, _, children) = walk(fd, &seg, 0, false, None, false, None, &ctx);
         let tree = Node { name: root.display().to_string(), size, count, children };
@@ -1858,6 +1832,38 @@ fn run_rule(cmd: RuleCmd, as_json: bool) {
     }
 }
 
+/// Index current paths and walk ancestors instead of comparing every pair.
+fn changes(flat: &[(String, u64)], previous: &HashMap<String, u64>, min: u64) -> Vec<(String, i64)> {
+    let mut current = HashSet::with_capacity(flat.len());
+    let mut deltas = HashMap::new();
+    for (path, size) in flat {
+        current.insert(path.as_str());
+        let delta = *size as i64 - previous.get(path).copied().unwrap_or(0) as i64;
+        if delta.unsigned_abs() >= min { deltas.insert(path.as_str(), delta); }
+    }
+    for (path, &size) in previous {
+        if size >= min && !current.contains(path.as_str()) {
+            deltas.insert(path.as_str(), -(size as i64));
+        }
+    }
+    let mut redundant = HashSet::new();
+    for (&path, &delta) in &deltas {
+        for ancestor in history::parents(path) {
+            if let Some(&d) = deltas.get(ancestor)
+                && d.signum() == delta.signum()
+                && delta.unsigned_abs() as f64 >= 0.7 * d.unsigned_abs() as f64
+            {
+                redundant.insert(ancestor);
+            }
+        }
+    }
+    let mut moved: Vec<_> = deltas.into_iter()
+        .filter(|(p, _)| !redundant.contains(p))
+        .map(|(p, d)| (p.to_owned(), d)).collect();
+    moved.sort_unstable_by(|a, b| b.1.unsigned_abs().cmp(&a.1.unsigned_abs()).then(a.0.cmp(&b.0)));
+    moved
+}
+
 fn run_scan(a: &ScanArgs, as_json: bool) {
     if a.hot {
         return run_hot(a.top.max(20), a.min.max(256 << 20), a.no_save, a.cross_mounts, a.apparent, as_json);
@@ -1874,14 +1880,14 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
             eprintln!("hog: {}: {}", root.display(), std::io::Error::last_os_error());
             continue;
         };
-        let prev = history::latest(&key);
-        let fast_cache = if a.fast {
-            prev.as_ref().map(|p| FastCache { ts: p.ts, sizes: p.sizes.clone() })
-        } else {
-            None
-        };
-        let min_file = if a.files > 0 { a.min } else { 0 };
-        let ctx = new_ctx(dev, a.cross_mounts, a.apparent, min_file, a.depth, history::RECORD_MIN, a.kinds, fast_cache);
+        // Allocated snapshots are never comparable with apparent sizes.
+        let use_cache = a.fast && !a.apparent && !a.cross_mounts;
+        let prev = if a.apparent { None } else { history::latest(&key, use_cache) };
+        let mut ctx = new_ctx(dev, a.cross_mounts, a.apparent, LargestFiles::new(a.files, a.min),
+            a.depth, history::RECORD_MIN, a.kinds, prev.as_ref().filter(|_| use_cache));
+        if !a.no_save && !a.apparent && !a.cross_mounts {
+            ctx.cache_out = Some(Mutex::default());
+        }
         let root_seg = PathSeg { parent: None, name: root.as_os_str().as_bytes() };
         let (size, count, _, children) = walk(fd, &root_seg, 0, false, None, false, None, &ctx);
         let tree = Node { name: key.clone(), size, count, children };
@@ -1891,32 +1897,27 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
         let mut flat = Vec::new();
         flatten(&tree, &key, &mut flat);
 
-        // Compute changed folders since last scan
-        let mut moved: Vec<(String, i64)> = Vec::new();
-        if let Some(p) = prev {
-            moved = flat.iter()
-                .map(|(path, s)| (path.clone(), *s as i64 - *p.sizes.get(path).unwrap_or(&0) as i64))
-                .chain(p.sizes.iter().filter(|(path, _)| path.starts_with(&key)
-                    && !flat.iter().any(|(f, _)| f == *path)).map(|(path, s)| (path.clone(), -(*s as i64))))
-                .filter(|(_, d)| d.unsigned_abs() >= (a.min / 4).max(32 << 20))
-                .collect();
-            let all = moved.clone();
-            moved.retain(|(path, d)| {
-                let pre = format!("{}/", path.trim_end_matches('/'));
-                !all.iter().any(|(q, e)| q.starts_with(&pre) && e.signum() == d.signum()
-                    && e.unsigned_abs() as f64 >= 0.7 * d.unsigned_abs() as f64)
-            });
-            moved.sort_by_key(|(_, d)| std::cmp::Reverse(d.unsigned_abs()));
+        let reused = std::mem::take(&mut *ctx.cache_hits.lock().unwrap());
+        let hits = reused.len() as u64;
+        let mut cache = ctx.cache_out.take().map(|out| out.into_inner().unwrap()).unwrap_or_default();
+        if hits > 0 && let Some(p) = prev {
+            // Carry skipped descendants forward so they don't look deleted
+            // today and newly created on the next full scan.
+            for (path, &size) in &p.sizes {
+                if history::parents(path).any(|parent| reused.contains(parent)) {
+                    flat.push((path.clone(), size));
+                    if let Some(&meta) = p.cache.get(path) { cache.insert(path.clone(), meta); }
+                }
+            }
         }
+        let moved = prev.map(|p| changes(&flat, &p.sizes, (a.min / 4).max(32 << 20))).unwrap_or_default();
 
-        let hits = ctx.cache_hits.load(Ordering::Relaxed);
         // Subtrees reused from the `--fast` cache weren't walked, so clones
         // inside them would look like clones outside the scan.
         let clone_shared_outside = (hits == 0).then(|| ctx.clone_shared_outside());
         let mut kinds = std::mem::take(&mut *ctx.kinds.lock().unwrap());
         kinds.sort_unstable_by(|x, y| y.1.cmp(&x.1));
-        let mut files = ctx.big_files.into_inner().unwrap();
-        files.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+        let files = ctx.big_files.sorted();
         let errors = ctx.errors.load(Ordering::Relaxed);
 
         if as_json {
@@ -1960,6 +1961,7 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
                 ("size", Val::UInt(tree.size)),
                 ("size_human", Val::Str(human(tree.size))),
                 ("files", Val::UInt(tree.count)),
+                ("cached_subtrees", Val::UInt(hits)),
                 ("clone_shared_outside_bytes", clone_shared_outside.map(Val::UInt).unwrap_or(Val::Null)),
                 ("elapsed_secs", Val::Num((secs * 1000.0).round() / 1000.0)),
                 ("unreadable", Val::UInt(errors)),
@@ -2021,7 +2023,7 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
         }
 
         if !a.no_save && !a.apparent {
-            if let Err(e) = history::save(&key, history::now(), &flat) {
+            if let Err(e) = history::save_scan(&key, history::now(), &flat, &cache) {
                 eprintln!("hog: could not save snapshot: {e}");
             }
         }
@@ -2041,9 +2043,10 @@ fn main() {
             if libc::setrlimit(libc::RLIMIT_NOFILE, &r) != 0 { r.rlim_cur = 10240; libc::setrlimit(libc::RLIMIT_NOFILE, &r); }
         }
     }
-    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+    if !matches!(cli.cmd, Some(Cmd::Mem { .. } | Cmd::Rule { .. } | Cmd::Vault { .. }))
+        && std::env::var_os("RAYON_NUM_THREADS").is_none() {
         let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
-        let _ = rayon::ThreadPoolBuilder::new().num_threads((n * 2).clamp(12, 22)).build_global();
+        let _ = rayon::ThreadPoolBuilder::new().num_threads((n + n / 2).clamp(12, 22)).build_global();
     }
 
     match cli.cmd {
@@ -2070,6 +2073,35 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn largest_files_bound_memory_and_filter_before_allocating() {
+        let files = LargestFiles::new(3, 10);
+        files.consider(9, || panic!("below minimum"));
+        for size in [10, 45, 45, 12, 100, 25] {
+            files.consider(size, || PathBuf::from(size.to_string()));
+            assert!(files.heap.lock().unwrap().len() <= 3);
+        }
+        files.consider(44, || panic!("below cutoff"));
+        let sizes: Vec<_> = files.sorted().into_iter().map(|v| v.0).collect();
+        assert_eq!(sizes, [100, 45, 45]);
+        LargestFiles::new(0, 0).consider(100, || panic!("disabled"));
+    }
+
+    #[test]
+    fn changes_filter_only_matching_ancestors_and_signs() {
+        let previous = HashMap::from([
+            ("/a".into(), 100), ("/a/gone".into(), 80), ("/ab".into(), 60),
+            ("/b".into(), 200), ("/b/gone".into(), 70),
+        ]);
+        let current = vec![("/a".into(), 200), ("/ab/new".into(), 150),
+            ("/b".into(), 100), ("/tiny".into(), 9)];
+        let found = changes(&current, &previous, 10);
+        assert_eq!(found, vec![("/ab/new".into(), 150), ("/a".into(), 100),
+            ("/a/gone".into(), -80), ("/b/gone".into(), -70), ("/ab".into(), -60)]);
+        assert_eq!(history::parents("/one/two").collect::<Vec<_>>(), ["/one", "/"]);
+        assert_eq!(history::parents("/").count(), 0);
+    }
 
     #[test]
     fn dedup_nested_drops_children() {

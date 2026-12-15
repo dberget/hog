@@ -19,6 +19,7 @@ pub struct Entry<'a> {
     pub size: u64, // allocated bytes (or apparent bytes when apparent=true)
     /// Modification time in Unix seconds.
     pub mtime: u64,
+    pub mtime_ns: u64,
     /// Number of entries inside a directory (excluding . and ..), when known.
     pub dir_entries: Option<u32>,
     /// Identifies the data this file shares with its full clones (APFS
@@ -230,15 +231,18 @@ mod imp {
                         let mut objtype = 0u32;
                         if r_cmn & CMN_OBJTYPE != 0 { objtype = rd(q as *const u32); q = q.add(4); }
                         let mut mtime = 0u64;
+                        let mut nanos = 0;
                         if r_cmn & CMN_MODTIME != 0 {
                             let ts = rd(q as *const libc::timespec);
                             mtime = ts.tv_sec.max(0) as u64;
+                            nanos = ts.tv_nsec as u64;
                             q = q.add(std::mem::size_of::<libc::timespec>());
                         }
                         let mut ino = 0u64;
                         if r_cmn & CMN_FILEID != 0 { ino = rd(q as *const u64); q = q.add(8); }
                         let mut e = Entry {
                             name, dev, ino, nlink: 1, size: 0, mtime, dir_entries: None,
+                            mtime_ns: mtime.saturating_mul(1_000_000_000).saturating_add(nanos),
                             clone_id: 0, clone_refs: 1, shares_all_blocks: false,
                             kind: match objtype { VREG => Kind::File, VDIR => Kind::Dir, _ => Kind::Other },
                         };
@@ -303,6 +307,8 @@ mod imp {
                 dev: st.st_dev as u64, ino: st.st_ino as u64, nlink: st.st_nlink as u32,
                 size: if apparent { st.st_size as u64 } else { st.st_blocks as u64 * 512 },
                 mtime: st.st_mtime.max(0) as u64,
+                mtime_ns: (st.st_mtime.max(0) as u64).saturating_mul(1_000_000_000)
+                    .saturating_add(st.st_mtime_nsec as u64),
                 dir_entries: None,
                 clone_id: 0, clone_refs: 1, shares_all_blocks: false,
             });
