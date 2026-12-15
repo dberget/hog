@@ -66,6 +66,8 @@ Almost all time is spent in the APFS kernel answering metadata calls; `hog`'s ow
 
 (`hog` prints sizes in binary units: 15665 MB = 15.3G.)
 
+**APFS clones.** Files copied with `clonefile` or `cp -c` share one copy of their blocks until one of them changes: Chrome's `code_sign_clone` folders, copy-on-write `node_modules` installs, duplicated app bundles. `du` counts that copy once per clone, so a folder of clones can look many times larger than the space it takes. `hog` charges each full clone an equal share of the copy, so a scan of a whole volume adds up to what is on disk and a tree with clones in it comes out smaller than `du` reports. When part of a scanned folder is also held by clones outside it, `hog` says how much (`clone_shared_outside_bytes` in `--json`), because deleting the folder would not free that part. `hog check`, `hog hot`, and `hog plan` / `hog clean` with `--checks` or `--hot` leave that part out of the sizes they report. Clones that have since been partly rewritten are still counted in full, and `--apparent` counts every clone in full.
+
 ## Install
 
 ```bash

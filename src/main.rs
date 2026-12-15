@@ -11,9 +11,10 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -320,6 +321,18 @@ const KINDS: &[&str] = &[
 
 const LINK_SHARDS: usize = 64;
 
+/// A set of full clones (files sharing every block, e.g. made by `cp -c` or
+/// `clonefile`) as far as one scan has met it.
+struct CloneGroup {
+    /// Members counted in this scan.
+    seen: u32,
+    /// Members on the whole volume (1 when a flagged entry has no tracked count,
+    /// e.g. HFS-compressed `decmpfs` files, cached to avoid repeated lookups).
+    refs: u32,
+    /// Exact sum of bytes charged to this group across all members seen so far.
+    charged: u64,
+}
+
 /// Immutable-ish dependency/object folders eligible for `--fast` cached reuse
 /// when their directory mtime hasn't changed since the previous snapshot.
 const FAST_CACHE_DIRS: &[&str] = &[
@@ -342,9 +355,23 @@ struct Ctx {
     fast_cache: Option<FastCache>,
     cache_hits: AtomicU64,
     seen_links: [Mutex<HashSet<(u64, u64)>>; LINK_SHARDS],
+    clones: [Mutex<HashMap<(u64, u64), CloneGroup>>; LINK_SHARDS],
     big_files: Mutex<Vec<(u64, PathBuf)>>,
     kinds: Mutex<Vec<(&'static str, u64, u64, PathBuf)>>, // (kind, size, max_mtime, path)
     errors: AtomicU64,
+}
+
+impl Ctx {
+    /// Bytes counted in this scan that full clones outside it also hold, so
+    /// deleting everything scanned would not free them.
+    fn clone_shared_outside(&self) -> u64 {
+        self.clones.iter().map(|shard| {
+            shard.lock().unwrap().values()
+                .filter(|g| g.refs > 1 && g.seen < g.refs)
+                .map(|g| g.charged)
+                .sum::<u64>()
+        }).sum()
+    }
 }
 
 /// Zero-allocation stack linked-list of path segments, materialized only for
@@ -381,6 +408,8 @@ fn walk(
     level: usize,
     in_kind: bool,
     expected: Option<u32>,
+    eager_clones: bool,
+    sibling_eager: Option<&AtomicBool>,
     ctx: &Ctx,
 ) -> (u64, u64, u64, Vec<Node>) {
     let mut size = 0u64;
@@ -389,7 +418,10 @@ fn walk(
     let mut dir_buf: Vec<u8> = Vec::new();
     // (start, end, expected_entries, dir_mtime)
     let mut subdirs: Vec<(usize, usize, Option<u32>, u64)> = Vec::new();
-    let ok = scan::list(fd, ctx.apparent, expected, |e| {
+    let eager = eager_clones || sibling_eager.is_some_and(|f| f.load(Ordering::Relaxed));
+    let mut regular_files = 0u32;
+    let mut uncached_clones = 0u32;
+    let ok = scan::list(fd, ctx.apparent, eager, expected, |e| {
         let s = e.size;
         if e.mtime > max_mtime { max_mtime = e.mtime; }
         match e.kind {
@@ -409,6 +441,59 @@ fn walk(
                         return;
                     }
                 }
+                regular_files = regular_files.saturating_add(1);
+                // Full clones share one copy of their blocks. Charge each one
+                // an equal share, so the copy is counted once across the
+                // volume instead of once per clone.
+                let mut s = s;
+                if s > 0 && e.clone_id != 0 {
+                    if e.clone_refs > 1 {
+                        let shard = (e.clone_id as usize) & (LINK_SHARDS - 1);
+                        let mut map = ctx.clones[shard].lock().unwrap();
+                        let entry = map.entry((e.dev, e.clone_id));
+                        let is_new = matches!(entry, std::collections::hash_map::Entry::Vacant(_));
+                        let g = entry.or_insert(CloneGroup { seen: 0, refs: e.clone_refs, charged: 0 });
+                        if g.refs > 1 {
+                            s /= g.refs as u64;
+                            g.seen += 1;
+                            g.charged += s;
+                        }
+                        if is_new {
+                            uncached_clones = uncached_clones.saturating_add(1);
+                        }
+                    } else if e.shares_all_blocks {
+                        let shard = (e.clone_id as usize) & (LINK_SHARDS - 1);
+                        let cached = {
+                            let mut map = ctx.clones[shard].lock().unwrap();
+                            if let Some(g) = map.get_mut(&(e.dev, e.clone_id)) {
+                                if g.refs > 1 {
+                                    let share = s / g.refs as u64;
+                                    g.seen += 1;
+                                    g.charged += share;
+                                    Some(share)
+                                } else {
+                                    Some(s)
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(share) = cached {
+                            s = share;
+                        } else {
+                            uncached_clones = uncached_clones.saturating_add(1);
+                            let refs = scan::clone_refcnt(fd, e.name);
+                            let mut map = ctx.clones[shard].lock().unwrap();
+                            let g = map.entry((e.dev, e.clone_id))
+                                .or_insert(CloneGroup { seen: 0, refs, charged: 0 });
+                            if g.refs > 1 {
+                                s /= g.refs as u64;
+                                g.seen += 1;
+                                g.charged += s;
+                            }
+                        }
+                    }
+                }
                 size += s;
                 count += 1;
                 if ctx.min_file > 0 && s >= ctx.min_file {
@@ -419,6 +504,17 @@ fn walk(
         }
     });
     if !ok { ctx.errors.fetch_add(1, Ordering::Relaxed); }
+
+    // If this directory had many unseen clones, switch its siblings/children to
+    // bulk `CMNEXT_CLONE_REFCNT` so dense unique clone trees avoid per-file
+    // `getattrlistat` calls; normal directories stay on fast `CMNEXT_EXT_FLAGS`.
+    let dense_new_clones = uncached_clones >= 16 && uncached_clones.saturating_mul(4) >= regular_files;
+    if dense_new_clones {
+        if let Some(flag) = sibling_eager {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+    let child_eager = if regular_files == 0 { eager } else { dense_new_clones };
 
     let try_fast_hit = |name_bytes: &[u8], dir_mtime: u64, child_seg: &PathSeg<'_>| -> Option<u64> {
         let fc = ctx.fast_cache.as_ref()?;
@@ -463,7 +559,7 @@ fn walk(
             let cfd = scan::open_dir(fd, cstr);
             unsafe { libc::close(fd) };
             if let Some(cfd) = cfd {
-                let (cs, cc, cm, cch) = walk(cfd, &child_seg, level + 1, in_kind || kind.is_some(), exp, ctx);
+                let (cs, cc, cm, cch) = walk(cfd, &child_seg, level + 1, in_kind || kind.is_some(), exp, child_eager, None, ctx);
                 let eff_m = cm.max(dir_mtime);
                 if let Some(k) = kind {
                     ctx.kinds.lock().unwrap().push((k, cs, eff_m, child_seg.to_path_buf(None)));
@@ -482,6 +578,7 @@ fn walk(
             }
         }
     } else {
+        let child_sibling_eager = AtomicBool::new(child_eager);
         let results: Vec<(u64, u64, u64, Option<Node>)> = subdirs
             .par_iter()
             .filter_map(|&(start, end, exp, dir_mtime)| {
@@ -511,7 +608,10 @@ fn walk(
                     Some(cfd) => cfd,
                     None => { ctx.errors.fetch_add(1, Ordering::Relaxed); return None; }
                 };
-                let (cs, cc, cm, cch) = walk(cfd, &child_seg, level + 1, in_kind || kind.is_some(), exp, ctx);
+                let (cs, cc, cm, cch) = walk(
+                    cfd, &child_seg, level + 1, in_kind || kind.is_some(),
+                    exp, child_eager, Some(&child_sibling_eager), ctx,
+                );
                 let eff_m = cm.max(dir_mtime);
                 if let Some(k) = kind {
                     ctx.kinds.lock().unwrap().push((k, cs, eff_m, child_seg.to_path_buf(None)));
@@ -640,6 +740,7 @@ fn new_ctx(
         fast_cache,
         cache_hits: AtomicU64::new(0),
         seen_links: std::array::from_fn(|_| Mutex::new(HashSet::new())),
+        clones: std::array::from_fn(|_| Mutex::new(HashMap::new())),
         big_files: Mutex::new(Vec::new()),
         kinds: Mutex::new(Vec::new()),
         errors: AtomicU64::new(0),
@@ -660,6 +761,8 @@ fn mtime_to_age_days(mtime: u64) -> Option<u64> {
 
 /// Returns `(size_bytes, max_mtime_secs)` using deep traversal so staleness
 /// reflects the most recently modified file inside a directory.
+/// When `apparent` is false, the size is what deleting `path` would free:
+/// blocks that full clones outside `path` also hold are left out.
 fn measure_path(path: &Path, cross: bool, apparent: bool) -> Option<(u64, u64)> {
     if path.is_file() {
         let md = std::fs::metadata(path).ok()?;
@@ -667,13 +770,26 @@ fn measure_path(path: &Path, cross: bool, apparent: bool) -> Option<(u64, u64)> 
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        return Some((md.len(), mt));
+        if apparent {
+            return Some((md.len(), mt));
+        }
+        let alloc = md.blocks().saturating_mul(512);
+        let freeable = if alloc > 0 {
+            if let Ok(c) = CString::new(path.as_os_str().as_bytes()) {
+                if scan::clone_refcnt(libc::AT_FDCWD, &c) > 1 { 0 } else { alloc }
+            } else {
+                alloc
+            }
+        } else {
+            0
+        };
+        return Some((freeable, mt));
     }
     let (fd, dev) = open_root(path)?;
     let ctx = new_ctx(dev, cross, apparent, 0, 0, u64::MAX, false, None);
     let seg = PathSeg { parent: None, name: path.as_os_str().as_bytes() };
-    let (sz, _, max_mt, _) = walk(fd, &seg, 0, true, None, &ctx);
-    Some((sz, max_mt))
+    let (sz, _, max_mt, _) = walk(fd, &seg, 0, true, None, false, None, &ctx);
+    Some((sz.saturating_sub(ctx.clone_shared_outside()), max_mt))
 }
 
 fn suggest_rule_cmd(path: &str) -> String {
@@ -1056,7 +1172,7 @@ fn collect_candidates(paths: &[PathBuf], hot: bool, use_checks: bool, min: u64, 
         let Some((fd, dev)) = open_root(&root) else { continue; };
         let ctx = new_ctx(dev, cross, false, 0, 2, min, true, None);
         let seg = PathSeg { parent: None, name: root.as_os_str().as_bytes() };
-        let (size, count, _, children) = walk(fd, &seg, 0, false, None, &ctx);
+        let (size, count, _, children) = walk(fd, &seg, 0, false, None, false, None, &ctx);
         let tree = Node { name: root.display().to_string(), size, count, children };
 
         // 1. Add all detected build/cache/dependency kind folders >= min (with deep mtime!)
@@ -1767,7 +1883,7 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
         let min_file = if a.files > 0 { a.min } else { 0 };
         let ctx = new_ctx(dev, a.cross_mounts, a.apparent, min_file, a.depth, history::RECORD_MIN, a.kinds, fast_cache);
         let root_seg = PathSeg { parent: None, name: root.as_os_str().as_bytes() };
-        let (size, count, _, children) = walk(fd, &root_seg, 0, false, None, &ctx);
+        let (size, count, _, children) = walk(fd, &root_seg, 0, false, None, false, None, &ctx);
         let tree = Node { name: key.clone(), size, count, children };
         let secs = t.elapsed().as_secs_f64();
         let prev = prev.as_ref();
@@ -1793,6 +1909,10 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
             moved.sort_by_key(|(_, d)| std::cmp::Reverse(d.unsigned_abs()));
         }
 
+        let hits = ctx.cache_hits.load(Ordering::Relaxed);
+        // Subtrees reused from the `--fast` cache weren't walked, so clones
+        // inside them would look like clones outside the scan.
+        let clone_shared_outside = (hits == 0).then(|| ctx.clone_shared_outside());
         let mut kinds = std::mem::take(&mut *ctx.kinds.lock().unwrap());
         kinds.sort_unstable_by(|x, y| y.1.cmp(&x.1));
         let mut files = ctx.big_files.into_inner().unwrap();
@@ -1840,6 +1960,7 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
                 ("size", Val::UInt(tree.size)),
                 ("size_human", Val::Str(human(tree.size))),
                 ("files", Val::UInt(tree.count)),
+                ("clone_shared_outside_bytes", clone_shared_outside.map(Val::UInt).unwrap_or(Val::Null)),
                 ("elapsed_secs", Val::Num((secs * 1000.0).round() / 1000.0)),
                 ("unreadable", Val::UInt(errors)),
                 ("children", Val::Arr(top_children)),
@@ -1848,7 +1969,6 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
                 ("largest_files", Val::Arr(files_json)),
             ]));
         } else {
-            let hits = ctx.cache_hits.load(Ordering::Relaxed);
             println!("\n{}  {}  ({} files, {:.2}s{}{ }){}", human(tree.size), key, tree.count, secs,
                 match errors { 0 => String::new(), e => format!(", {e} unreadable") },
                 match hits { 0 => String::new(), h => format!(", {h} cached subtrees") },
@@ -1856,6 +1976,10 @@ fn run_scan(a: &ScanArgs, as_json: bool) {
                     Some(p) => format!("  {} since last scan {}", { let d = change(Some(p), &key, tree.size); if d.is_empty() { "±0".into() } else { d } }, ago(p.ts)),
                     None => "  (first scan here: changes show from next time)".into(),
                 });
+            if let Some(shared) = clone_shared_outside.filter(|&n| n >= 1 << 20) {
+                println!("        ({} of this is shared with APFS clones outside this folder; deleting it would not free that space)",
+                    human(shared));
+            }
             print_tree(&tree, &key, a, prev, "", 0);
 
             if let Some(p) = prev {
@@ -1957,5 +2081,87 @@ mod tests {
         dedup_nested_candidates(&mut cands);
         let paths: Vec<&str> = cands.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(paths, vec!["/a/.next", "/a/.next-other"]);
+    }
+
+    /// Full clones share one copy of their data: a folder holding all of them
+    /// is charged for it once, a folder holding only some of them frees
+    /// nothing when deleted, hard links don't double-count, and dense clone
+    /// subtrees (adaptive bulk path) match lazy lookup results.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clones_are_counted_once() {
+        use std::io::Write;
+        const LEN: u64 = 4 << 20;
+        let base = std::env::temp_dir().join(format!("hog-clone-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let copies = base.join("copies");
+        std::fs::create_dir_all(&copies).unwrap();
+        let orig = base.join("orig.bin");
+        let mut f = std::fs::File::create(&orig).unwrap();
+        f.write_all(&vec![0xA5u8; LEN as usize]).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).unwrap();
+        let cloned = ["a.bin", "b.bin"].iter().all(|name| unsafe {
+            libc::clonefile(c(&orig).as_ptr(), c(&copies.join(name)).as_ptr(), 0) == 0
+        });
+        // Skip where the temp folder can't clone files, or the system doesn't
+        // report clone counts.
+        let mut tracked = false;
+        if cloned {
+            let (fd, _) = open_root(&copies).unwrap();
+            scan::list(fd, false, true, None, |e| tracked |= e.clone_refs == 3);
+            unsafe { libc::close(fd) };
+        }
+        if !tracked {
+            let _ = std::fs::remove_dir_all(&base);
+            eprintln!("skipped: no clone tracking in {}", base.display());
+            return;
+        }
+        // Add a hard link to one of the clones; it must not inflate `seen` or size.
+        std::fs::hard_link(copies.join("a.bin"), copies.join("a-link.bin")).unwrap();
+
+        let (all, _) = measure_path(&base, false, false).unwrap();
+        let (some, _) = measure_path(&copies, false, false).unwrap();
+        let (single, _) = measure_path(&orig, false, false).unwrap();
+        let (apparent, _) = measure_path(&base, false, true).unwrap();
+
+        // Also test a dense directory of 24 unique clones to exercise the
+        // adaptive bulk `CMNEXT_CLONE_REFCNT` path across sibling subdirs.
+        let dense_a = base.join("dense_a");
+        let dense_b = base.join("dense_b");
+        std::fs::create_dir_all(&dense_a).unwrap();
+        std::fs::create_dir_all(&dense_b).unwrap();
+        let chunk = vec![0x5Au8; 64 << 10];
+        for i in 0..24u32 {
+            let src = dense_a.join(format!("f{i:02}.bin"));
+            let dst = dense_b.join(format!("f{i:02}.bin"));
+            let mut df = std::fs::File::create(&src).unwrap();
+            df.write_all(&chunk).unwrap();
+            df.sync_all().unwrap();
+            drop(df);
+            assert_eq!(unsafe { libc::clonefile(c(&src).as_ptr(), c(&dst).as_ptr(), 0) }, 0);
+        }
+        let (dense_only_a, _) = measure_path(&dense_a, false, false).unwrap();
+        let (dense_both, _) = measure_path(&base, false, false).unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Three clones (plus hard link), one copy on disk.
+        assert!(all > LEN * 9 / 10 && all < LEN * 3 / 2, "all three clones measured {all}");
+        // The original outside `copies` still holds the data.
+        assert!(some < LEN / 2, "two of the three clones measured {some}");
+        // Deleting a single cloned file frees none of its shared blocks.
+        assert_eq!(single, 0, "single cloned file measured {single}");
+        // Apparent size is file length, so every clone (deduped for hard link) counts in full.
+        assert!(apparent >= LEN * 3, "apparent size measured {apparent}");
+        // Deleting only `dense_a` frees none of the 24 cloned 64 KiB files (1.5 MiB).
+        assert!(dense_only_a < (128 << 10), "dense_a alone measured {dense_only_a}");
+        // Whole `base` now holds 4 MiB + 24 * 64 KiB = 5.5 MiB once on disk.
+        let expected_total = LEN + 24 * (64 << 10);
+        assert!(
+            dense_both > expected_total * 9 / 10 && dense_both < expected_total * 11 / 10,
+            "dense_both measured {dense_both}, expected ~{expected_total}"
+        );
     }
 }
